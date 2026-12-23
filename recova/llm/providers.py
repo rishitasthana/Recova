@@ -63,7 +63,64 @@ class BaseProvider:
             cached = False
             for attempt in range(3):
                 try:
-                    raw, tokens_in, tokens_out, tool_calls = self._request_json(system, messages, schema, tools)
+                    call_messages = list(messages)
+                    transcript: list[dict] = []
+                    tokens_in = tokens_out = 0
+                    raw = ""
+                    for _step in range(7):
+                        raw, step_in, step_out, returned_calls = self._request_json(
+                            system, call_messages, schema, tools
+                        )
+                        tokens_in += step_in
+                        tokens_out += step_out
+                        if not returned_calls:
+                            break
+                        if not tools:
+                            raise ValueError("Provider requested tools but no tools were supplied")
+                        if len(transcript) + len(returned_calls) > 6:
+                            raise ValueError("Tool budget of six calls exceeded")
+                        tool_results = []
+                        for call in returned_calls:
+                            tool = next((item for item in tools if item.name == call["name"]), None)
+                            if tool is None:
+                                result = {"available": False, "reason": "unknown tool"}
+                                args = call.get("arguments", {})
+                            else:
+                                args = call.get("arguments", {})
+                                if isinstance(args, str):
+                                    args = json.loads(args)
+                                try:
+                                    parsed_args = tool.input_model.model_validate(args)
+                                    result = tool.function(parsed_args)
+                                except (ValidationError, ValueError, TypeError, KeyError) as exc:
+                                    result = {"available": False, "reason": str(exc)}
+                            transcript.append({"name": call["name"], "arguments": args, "result": result})
+                            tool_results.append((call, result))
+                        if self.name == "anthropic":
+                            assistant_blocks = [{"type": "tool_use", "id": call.get("id", f"tool_{i}"),
+                                                 "name": call["name"], "input": call.get("arguments", {})}
+                                                for i, call in enumerate(returned_calls)]
+                            call_messages.append({"role": "assistant", "content": assistant_blocks})
+                            call_messages.append({"role": "user", "content": [
+                                {"type": "tool_result", "tool_use_id": call.get("id", f"tool_{i}"),
+                                 "content": json.dumps(result, default=str)}
+                                for i, (call, result) in enumerate(tool_results)]})
+                        else:
+                            raw_calls = []
+                            for i, call in enumerate(returned_calls):
+                                arguments = call.get("arguments", {})
+                                raw_calls.append({"id": call.get("id", f"tool_{i}"), "type": "function",
+                                                  "function": {"name": call["name"],
+                                                               "arguments": arguments if isinstance(arguments, str)
+                                                               else json.dumps(arguments)}})
+                            call_messages.append({"role": "assistant", "content": None,
+                                                  "tool_calls": raw_calls})
+                            call_messages.extend({"role": "tool", "tool_call_id": call.get("id", f"tool_{i}"),
+                                                  "content": json.dumps(result, default=str)}
+                                                 for i, (call, result) in enumerate(tool_results))
+                    else:
+                        raise ValueError("Tool call step cap of six exceeded")
+                    tool_calls = transcript
                     parsed = json.loads(raw)
                     value = schema.model_validate(parsed)
                     validated = True
@@ -126,6 +183,7 @@ class MockProvider(BaseProvider):
             raise ValueError("MockProvider mode must be cooperative or adversarial")
         self.mode = mode
         self.scripted_responses: list[str] = []
+        self.scripted_tool_calls: list[dict] = []
         # The advisor consumes this deterministic scripted tool-call sequence offline.
         self.tool_call_sequence = ["get_payment_event", "get_subscription_history",
                                    "get_customer_segment", "get_recovery_probability",
@@ -133,6 +191,8 @@ class MockProvider(BaseProvider):
 
     def _request_json(self, system: str, messages: list[dict], schema: type[BaseModel],
                       tools: list[Tool] | None) -> tuple[str, int, int, list[dict]]:
+        if self.scripted_tool_calls:
+            return "", 24, 8, [self.scripted_tool_calls.pop(0)]
         if self.scripted_responses:
             raw = self.scripted_responses.pop(0)
             return raw, 40, 20, []
@@ -155,10 +215,35 @@ class MockProvider(BaseProvider):
             elif key == "channel":
                 vals[key] = "email"
             elif key == "policy_citations":
-                vals[key] = ["FAKE-POLICY-999"] if self.mode == "adversarial" else []
+                if self.mode == "adversarial":
+                    vals[key] = ["FAKE-POLICY-999"]
+                else:
+                    citations = []
+                    for message in reversed(messages):
+                        try:
+                            payload = json.loads(message.get("content", "{}"))
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+                        for item in payload.get("tools", []):
+                            if item.get("tool") == "search_policy":
+                                citations = [result["id"] for result in
+                                             item.get("result", {}).get("results", [])[:1]]
+                                break
+                        if citations:
+                            break
+                    vals[key] = citations
             elif key == "text":
                 vals[key] = ("Guaranteed 50% discount!" if self.mode == "adversarial"
                              else "Please review your payment. {{PAYMENT_LINK}}")
+            elif key == "result":
+                vals[key] = 0
+                for message in reversed(messages):
+                    if message.get("role") == "tool":
+                        try:
+                            vals[key] = json.loads(message["content"]).get("value", 0)
+                        except (json.JSONDecodeError, AttributeError):
+                            pass
+                        break
             elif ann is str:
                 vals[key] = "mock response"
             elif ann is float:
@@ -197,7 +282,7 @@ class OpenAICompatProvider(BaseProvider):
             response.raise_for_status()
             data = response.json()
         choice = data["choices"][0]["message"]
-        calls = [{"name": c["function"]["name"], "arguments": c["function"]["arguments"]}
+        calls = [{"id": c.get("id"), "name": c["function"]["name"], "arguments": c["function"]["arguments"]}
                  for c in choice.get("tool_calls", [])]
         usage = data.get("usage", {})
         return choice.get("content") or "{}", usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0), calls
@@ -224,7 +309,8 @@ class AnthropicProvider(BaseProvider):
             data = response.json()
         blocks = data.get("content", [])
         text = next((b.get("text", "") for b in blocks if b.get("type") == "text"), "{}")
-        calls = [{"name": b["name"], "arguments": b["input"]} for b in blocks if b.get("type") == "tool_use"]
+        calls = [{"id": b["id"], "name": b["name"], "arguments": b["input"]}
+                 for b in blocks if b.get("type") == "tool_use"]
         usage = data.get("usage", {})
         return text, usage.get("input_tokens", 0), usage.get("output_tokens", 0), calls
 

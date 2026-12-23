@@ -22,6 +22,9 @@ class GuardResult:
     allowed: bool
     violations: list[str]
     citation_ids: list[str]
+    citation_total: int
+    citation_valid: int
+    invalid_citations: list[str]
 
 
 def validate(proposal, context: GuardContext) -> GuardResult:
@@ -56,7 +59,15 @@ def validate(proposal, context: GuardContext) -> GuardResult:
     if action in CONTACT_ACTIONS and (context.now.hour >= QUIET_HOURS_START or context.now.hour < QUIET_HOURS_END):
         violations.append("contact proposed during quiet hours")
     citations = list(getattr(proposal, "policy_citations", []) or [])
+    valid_citations: list[str] = []
+    invalid_citations: list[str] = []
     for citation in citations:
         if context.known_policy_ids is None or citation not in context.known_policy_ids:
+            invalid_citations.append(citation)
             violations.append(f"unverifiable policy citation: {citation}")
-    return GuardResult(not violations, violations, citations)
+        else:
+            valid_citations.append(citation)
+    if hasattr(proposal, "policy_citations"):
+        proposal.policy_citations = valid_citations
+    return GuardResult(not violations, violations, valid_citations, len(citations),
+                       len(valid_citations), invalid_citations)

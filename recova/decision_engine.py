@@ -146,11 +146,13 @@ def decide(classification_id: int) -> Optional[int]:
     llm_decision = None
     violations: list[str] = []
     source = "rules"
+    citation_total = citation_valid = 0
     if mode in {"llm", "hybrid"}:
         try:
             from recova.agent import InterventionAdvisor
             from recova.guard import GuardContext, validate
             from recova.llm.providers import provider_from_env
+            from recova.rag import policy_ids
 
             event_age_days = _event_age_days(event_created_at)
             with db.get_connection() as conn:
@@ -161,13 +163,14 @@ def decide(classification_id: int) -> Optional[int]:
                     AND action_type IN ('send_reminder','escalate_promise_to_pay')
                     AND executed_at >= datetime('now','-7 days')""", (subscription_id,),
                 ).fetchone()["n"]
-            context = GuardContext(classification, error_code, retry_count, event_age_days, contacts)
+            context = GuardContext(classification, error_code, retry_count, event_age_days, contacts,
+                                   known_policy_ids=policy_ids())
             advisor = InterventionAdvisor(provider_from_env())
             proposal = advisor.propose(dict(event), decision, context, decision_id=decision_id)
             llm_decision = proposal.action
             guard_result = validate(proposal, context)
-            if not guard_result.allowed:
-                proposal.policy_citations = []
+            citation_total, citation_valid = guard_result.citation_total, guard_result.citation_valid
+            proposal.policy_citations = guard_result.citation_ids
             if guard_result.allowed:
                 final_decision = proposal.action
                 final_retry_at = proposal.retry_at.isoformat() if proposal.retry_at else (
@@ -182,6 +185,7 @@ def decide(classification_id: int) -> Optional[int]:
                 "rule_decision": decision, "llm_decision": llm_decision,
                 "final_decision": final_decision, "decision_source": source,
                 "guard_violations_json": json.dumps(violations),
+                "citation_total": citation_total, "citation_valid": citation_valid,
             })
         except Exception as exc:
             logger.warning("[decision] LLM advisor failed; rules decision retained: %s", exc)
@@ -190,6 +194,7 @@ def decide(classification_id: int) -> Optional[int]:
                 "rule_decision": decision, "llm_decision": llm_decision,
                 "final_decision": decision, "decision_source": "guard_override",
                 "guard_violations_json": json.dumps([f"LLM unavailable: {exc}"]),
+                "citation_total": citation_total, "citation_valid": citation_valid,
             })
 
     logger.info(

@@ -47,3 +47,8 @@ The first simulator migration exposed assumptions in the old code that every eve
 ## Limitations
 
 The simulator uses synthetic data and simplified assumptions. The mock provider is not a real LLM. The probability model and evaluation harness are not yet implemented, so no recovery or model performance claims are made.
+## Policy library and retrieval
+
+The synthetic policy library uses stable clause IDs. Run `make index` to build its local NumPy cosine index; `EMBEDDER=hashing-tfidf` is deterministic and offline. To use MiniLM locally, install `requirements-rag.txt` and set `EMBEDDER=sentence-transformer`. The API search route is `GET /policy/search?q=...&k=...`. The index files stay under ignored `data/index/`.
+
+Use `make llm-smoke` only when a provider API key and model are configured. It makes live calls; provider-free test and batch runs use the deterministic mock, which is not a real LLM.

@@ -1,5 +1,5 @@
 PYTHON ?= python
-.PHONY: setup gen-data train eval batch api dashboard test clean
+.PHONY: setup gen-data train eval batch api dashboard test clean index llm-smoke
 setup:
 	$(PYTHON) -m pip install -r requirements.txt
 gen-data:
@@ -16,5 +16,9 @@ dashboard:
 	$(PYTHON) -m streamlit run dashboard/app.py
 test:
 	$(PYTHON) -m pytest -q
+index:
+	$(PYTHON) scripts/build_policy_index.py
+llm-smoke:
+	$(PYTHON) scripts/llm_smoke_test.py
 clean:
 	$(PYTHON) -c "from pathlib import Path; Path('data/recova.db').unlink(missing_ok=True)"

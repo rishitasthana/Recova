@@ -21,12 +21,13 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 
 from recova import db
 from recova.pipeline import process_failed_payment
+from recova.rag import search_policy
 
 load_dotenv()
 
@@ -293,6 +294,15 @@ async def recover_payment(payload: dict):
 async def get_rules():
     """Return all deterministic decision rules and their execution statistics."""
     return db.get_rules_summary()
+
+
+@app.get("/policy/search", tags=["policy"])
+async def policy_search(q: str = Query(min_length=1), k: int = Query(default=5, ge=1, le=20)):
+    """Search the locally built clause-level synthetic policy index."""
+    try:
+        return search_policy(q, k)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=503, detail="Policy index is not built; run make index") from exc
 
 
 @app.get("/export/csv", tags=["export"])

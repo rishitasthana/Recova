@@ -8,7 +8,7 @@ from pydantic import BaseModel
 from recova import db
 from recova.agent import AgentProposal, InterventionAdvisor
 from recova.guard import GuardContext, validate
-from recova.llm import LLMOutputError
+from recova.llm import LLMOutputError, Tool
 from recova.llm.providers import MockProvider
 from recova.messages import generate_message, validate_message
 
@@ -42,7 +42,26 @@ def test_provider_raises_after_two_invalid_json_retries(test_db):
         provider.complete_json("s", [], TinyOutput, purpose="bad-json")
 
 
-def test_tool_agent_respects_step_cap_traces_and_handles_unavailable_tools(test_db):
+def test_mock_provider_tool_call_round_trip(test_db):
+    class AddArgs(BaseModel):
+        left: int
+        right: int
+    class Result(BaseModel):
+        result: int
+    provider = MockProvider(cache_enabled=False)
+    provider.scripted_tool_calls = [{"name": "add", "arguments": {"left": 2, "right": 3}}]
+    tool = Tool("add", "Add two numbers", AddArgs,
+                lambda args: {"value": args.left + args.right})
+    completion = provider.complete_json("calculate", [{"role": "user", "content": "2+3"}],
+                                        Result, tools=[tool], purpose="tool-round-trip")
+    assert completion.value.result == 5
+    assert completion.tool_calls[0]["result"] == {"value": 5}
+
+
+def test_tool_agent_respects_step_cap_traces_and_handles_unavailable_tools(test_db, tmp_path, monkeypatch):
+    from recova.rag import build_index
+    build_index(index_dir=tmp_path / "idx", embedder_name="hashing")
+    monkeypatch.setenv("POLICY_INDEX_DIR", str(tmp_path / "idx"))
     event_id = db.insert_payment_event({"event_id": "phase2-agent-event", "payment_id": "p-agent",
         "subscription_id": "s-agent", "customer_id": "c-agent", "status": "failed", "amount": 99900,
         "error_code": "unknown_novel", "error_reason": "novel issuer message", "raw_payload": "{}"})
@@ -53,8 +72,10 @@ def test_tool_agent_respects_step_cap_traces_and_handles_unavailable_tools(test_
     with db.get_connection() as conn:
         rows = conn.execute("SELECT * FROM agent_trace WHERE decision_id IS NULL ORDER BY step").fetchall()
     assert len(rows) == 5
-    unavailable = [json.loads(row["result_json"]) for row in rows if row["tool"] in {"search_policy", "get_recovery_probability"}]
-    assert unavailable and all(item["available"] is False for item in unavailable)
+    unavailable = [json.loads(row["result_json"]) for row in rows if row["tool"] == "get_recovery_probability"]
+    retrieval = [json.loads(row["result_json"]) for row in rows if row["tool"] == "search_policy"]
+    assert unavailable and unavailable[0]["available"] is False
+    assert retrieval and retrieval[0]["available"] is True and retrieval[0]["results"]
 
 
 def test_guard_rejects_hard_permanent_retry_and_fake_citations():
@@ -110,6 +131,8 @@ def test_decision_mode_llm_records_classifier_and_guard_decisions(test_db, monke
     assert decision["llm_decision"] == "retry_now"
     assert decision["decision_source"] == "guard_override"
     assert "unverifiable policy citation" in decision["guard_violations_json"]
+    assert decision["citation_total"] == 1
+    assert decision["citation_valid"] == 0
 
 
 @pytest.mark.parametrize("confidence, expected_source, expected_class", [

@@ -213,6 +213,8 @@ def init_db(db_path: str | None = None) -> None:
             "final_decision": "TEXT",
             "decision_source": "TEXT NOT NULL DEFAULT 'rules'",
             "guard_violations_json": "TEXT NOT NULL DEFAULT '[]'",
+            "citation_total": "INTEGER NOT NULL DEFAULT 0",
+            "citation_valid": "INTEGER NOT NULL DEFAULT 0",
         }
         for column, definition in additions.items():
             if column not in decision_columns:
@@ -324,8 +326,9 @@ def insert_decision(data: dict) -> int:
     sql = """
         INSERT INTO decisions
             (classification_id, decision, retry_at, rule_triggered, rule_explanation,
-             rule_decision, llm_decision, final_decision, decision_source, guard_violations_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             rule_decision, llm_decision, final_decision, decision_source, guard_violations_json,
+             citation_total, citation_valid)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
     with get_connection() as conn:
         cur = conn.execute(sql, (
@@ -339,6 +342,8 @@ def insert_decision(data: dict) -> int:
             data.get("final_decision", data["decision"]),
             data.get("decision_source", "rules"),
             data.get("guard_violations_json", "[]"),
+            data.get("citation_total", 0),
+            data.get("citation_valid", 0),
         ))
         return cur.lastrowid
 
@@ -347,11 +352,13 @@ def update_decision_proposal(decision_id: int, data: dict) -> None:
     with get_connection() as conn:
         conn.execute(
             """UPDATE decisions SET decision = ?, retry_at = ?, rule_decision = ?,
-            llm_decision = ?, final_decision = ?, decision_source = ?, guard_violations_json = ?
+            llm_decision = ?, final_decision = ?, decision_source = ?, guard_violations_json = ?,
+            citation_total = ?, citation_valid = ?
             WHERE id = ?""",
             (data["decision"], data.get("retry_at"), data.get("rule_decision"),
              data.get("llm_decision"), data.get("final_decision"),
-             data.get("decision_source", "rules"), data.get("guard_violations_json", "[]"), decision_id),
+             data.get("decision_source", "rules"), data.get("guard_violations_json", "[]"),
+             data.get("citation_total", 0), data.get("citation_valid", 0), decision_id),
         )
 
 

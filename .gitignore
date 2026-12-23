@@ -50,3 +50,4 @@ data/*.sqlite
 .venv/
 data/sim_data_seed_*.json
 data/llm_cache/
+data/index/

@@ -28,6 +28,10 @@ class CustomerInput(BaseModel):
 class EmptyInput(BaseModel):
     pass
 
+class PolicySearchInput(BaseModel):
+    query: str
+    k: int = Field(default=5, ge=1, le=20)
+
 
 class InterventionAdvisor:
     def __init__(self, provider: LLMProvider, step_cap: int = 6, tool_budget: int = 6):
@@ -75,13 +79,19 @@ class InterventionAdvisor:
             return {"rules_engine_verdict": rules_verdict, "allowed_actions": [rules_verdict]}
         def unavailable(args: EmptyInput):
             return {"available": False, "reason": "Phase 3/4 implementation pending"}
+        def search_policy(args: PolicySearchInput):
+            try:
+                from recova.rag import search_policy as policy_search
+                return {"available": True, "results": policy_search(args.query, args.k)}
+            except (FileNotFoundError, OSError, ValueError) as exc:
+                return {"available": False, "reason": f"Policy index unavailable: {exc}"}
         return [
             Tool("get_payment_event", "Read the payment event", EventInput, get_payment_event),
             Tool("get_subscription_history", "Read retry and outcome history", SubscriptionInput, get_subscription_history),
             Tool("get_customer_segment", "Read customer segment and tenure", CustomerInput, get_customer_segment),
             Tool("check_policy_bounds", "Read deterministic policy verdict", EmptyInput, check_policy_bounds),
             Tool("get_recovery_probability", "Optional recovery probability model", EmptyInput, unavailable),
-            Tool("search_policy", "Optional policy retrieval search", EmptyInput, unavailable),
+            Tool("search_policy", "Search synthetic payment recovery policy clauses", PolicySearchInput, search_policy),
         ]
 
     def propose(self, event: dict, rules_verdict: str, context: GuardContext,
@@ -91,7 +101,8 @@ class InterventionAdvisor:
             "get_payment_event": {"event_id": event["id"]},
             "get_subscription_history": {"subscription_id": event["subscription_id"]},
             "get_customer_segment": {"customer_id": event.get("customer_id")},
-            "get_recovery_probability": {}, "search_policy": {}, "check_policy_bounds": {},
+            "get_recovery_probability": {}, "search_policy": {"query": "retry cadence and hard decline limits", "k": 5},
+            "check_policy_bounds": {},
         }
         sequence = [(name, tool_args[name]) for name in
                     getattr(self.provider, "tool_call_sequence", list(tool_args)) if name in tool_args]
@@ -108,8 +119,12 @@ class InterventionAdvisor:
                                    "args_json": json.dumps(args, sort_keys=True),
                                    "result_json": json.dumps(result, default=str, sort_keys=True)})
         completion = self.provider.complete_json(
-            "Propose one recovery action. Rules verdict is the safety fallback. Return JSON only.",
+            "Propose one recovery action. Rules verdict is the safety fallback. Cite only exact clause IDs returned by search_policy; never invent IDs. Return JSON only.",
             [{"role": "user", "content": json.dumps({"event": event, "rules_verdict": rules_verdict,
                                                        "tools": tool_results}, default=str, sort_keys=True)}],
             AgentProposal, tools=tools, purpose="intervention_advisor", event_id=event["id"])
+        for offset, call in enumerate(completion.tool_calls, start=len(tool_results) + 1):
+            db.insert_agent_trace({"decision_id": decision_id, "step": offset, "tool": call["name"],
+                                   "args_json": json.dumps(call.get("arguments", {}), sort_keys=True),
+                                   "result_json": json.dumps(call.get("result", {}), default=str, sort_keys=True)})
         return completion.value
