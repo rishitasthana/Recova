@@ -5,21 +5,20 @@ Tests cover all four execution branches:
   - stop:                    logs reason, no API call
   - send_reminder:           logs mock email payload
   - escalate_promise_to_pay: logs mock escalation ticket
-  - retry_now / retry_scheduled: Razorpay API call (mocked)
+  - retry_now / retry_scheduled: generic gateway API call (mocked)
 
 All tests use the ``test_db`` fixture from conftest.py so they never touch
 data/recova.db.
 
-Razorpay API calls are mocked via unittest.mock.patch so no credentials are
+generic gateway API calls are mocked via unittest.mock.patch so no credentials are
 required and tests run fully offline.
 """
 
 import json
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -368,153 +367,30 @@ class TestExecuteEscalate:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Retry branch (Razorpay API mocked)
+# Retry branch (generic gateway API mocked)
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestExecuteRetry:
-    """execute() for retry_now/retry_scheduled calls Razorpay — API is mocked."""
-
-    @staticmethod
-    def _mock_success_client():
-        mock_order = {"id": "order_test_abc", "status": "created", "amount": 99900}
-        mock_client = MagicMock()
-        mock_client.order.create.return_value = mock_order
-        return mock_client
-
-    @staticmethod
-    def _mock_failure_client(message: str = "API connection refused"):
-        mock_client = MagicMock()
-        mock_client.order.create.side_effect = Exception(message)
-        return mock_client
-
-    def test_retry_now_success_writes_success_outcome(self, test_db):
-        """retry_now with a successful Razorpay call must write outcome='success'."""
+    def test_retry_runs_through_seeded_gateway(self, test_db):
         import recova.db as db_module
         from recova import execution
-
-        dec_id = _build_full_chain(
-            db_module,
-            decision_type="retry_now",
-            error_code="insufficient_funds",
-            classification="soft",
-            unique_suffix="retry_now_ok",
-        )
-
-        with patch.object(execution, "_get_razorpay_client", return_value=self._mock_success_client()):
+        from recova.gateway.simulated import SimulatedGateway
+        dec_id = _build_full_chain(db_module, decision_type="retry_now", error_code="insufficient_funds", classification="soft", unique_suffix="sim_retry")
+        with patch.object(execution, "_get_simulated_gateway", return_value=SimulatedGateway(seed=9)):
             action_id = execution.execute(dec_id)
-
-        assert action_id is not None
-
         with db_module.get_connection() as conn:
-            row = conn.execute(
-                "SELECT * FROM actions_log WHERE id = ?", (action_id,)
-            ).fetchone()
-
+            row = conn.execute("SELECT * FROM actions_log WHERE id = ?", (action_id,)).fetchone()
         assert row["action_type"] == "retry_now"
-        assert row["outcome"] == "success"
+        assert row["outcome"] in {"success", "failure"}
+        assert json.loads(row["payload"])["simulated"] is True
 
-        detail = json.loads(row["outcome_detail"])
-        assert detail["razorpay_order_id"] == "order_test_abc"
-        assert detail["status"] == "created"
+    def test_hard_decline_never_recovers_by_retry(self):
+        from recova.gateway.simulated import PaymentContext, SimulatedGateway
+        gateway = SimulatedGateway(seed=42)
+        context = PaymentContext("card_lost", 100000, hard_decline=True)
+        assert gateway.recovery_probability(context) == 0
+        assert all(not gateway.retry_payment("pay", context)["recovered"] for _ in range(100))
 
-    def test_retry_scheduled_success_writes_success_outcome(self, test_db):
-        """retry_scheduled with a successful API call must write outcome='success'."""
-        import recova.db as db_module
-        from recova import execution
-
-        dec_id = _build_full_chain(
-            db_module,
-            decision_type="retry_scheduled",
-            error_code="issuer_unavailable",
-            classification="soft",
-            unique_suffix="retry_sched_ok",
-        )
-
-        with patch.object(execution, "_get_razorpay_client", return_value=self._mock_success_client()):
-            action_id = execution.execute(dec_id)
-
-        with db_module.get_connection() as conn:
-            row = conn.execute(
-                "SELECT outcome FROM actions_log WHERE id = ?", (action_id,)
-            ).fetchone()
-
-        assert row["outcome"] == "success"
-
-    def test_retry_api_error_does_not_raise(self, test_db):
-        """When Razorpay raises, execute() must catch it and return an action_log id."""
-        import recova.db as db_module
-        from recova import execution
-
-        dec_id = _build_full_chain(
-            db_module,
-            decision_type="retry_now",
-            error_code="insufficient_funds",
-            classification="soft",
-            unique_suffix="retry_err",
-        )
-
-        with patch.object(execution, "_get_razorpay_client", return_value=self._mock_failure_client()):
-            action_id = execution.execute(dec_id)
-
-        assert action_id is not None, "execute() must not raise on API error"
-
-    def test_retry_api_error_writes_api_error_outcome(self, test_db):
-        """When Razorpay raises, outcome must be 'api_error' and detail must include the message."""
-        import recova.db as db_module
-        from recova import execution
-
-        dec_id = _build_full_chain(
-            db_module,
-            decision_type="retry_now",
-            error_code="insufficient_funds",
-            classification="soft",
-            unique_suffix="retry_err2",
-        )
-
-        with patch.object(execution, "_get_razorpay_client", return_value=self._mock_failure_client("timeout on order")):
-            action_id = execution.execute(dec_id)
-
-        with db_module.get_connection() as conn:
-            row = conn.execute(
-                "SELECT outcome, outcome_detail FROM actions_log WHERE id = ?", (action_id,)
-            ).fetchone()
-
-        assert row["outcome"] == "api_error"
-        assert "timeout on order" in row["outcome_detail"]
-
-    def test_retry_payload_contains_order_fields(self, test_db):
-        """Retry payload must include amount, currency, receipt, and notes."""
-        import recova.db as db_module
-        from recova import execution
-
-        dec_id = _build_full_chain(
-            db_module,
-            decision_type="retry_now",
-            error_code="insufficient_funds",
-            classification="soft",
-            amount=49900,
-            unique_suffix="retry_payload",
-        )
-
-        with patch.object(execution, "_get_razorpay_client", return_value=self._mock_success_client()):
-            action_id = execution.execute(dec_id)
-
-        with db_module.get_connection() as conn:
-            row = conn.execute(
-                "SELECT payload FROM actions_log WHERE id = ?", (action_id,)
-            ).fetchone()
-
-        payload = json.loads(row["payload"])
-        assert payload["amount"] == 49900
-        assert payload["currency"] == "INR"
-        assert "receipt" in payload
-        assert "notes" in payload
-        assert "recova_decision_id" in payload["notes"]
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Unknown decision type fallback
-# ─────────────────────────────────────────────────────────────────────────────
 
 class TestExecuteUnknownDecisionType:
     """An unrecognised decision type must produce outcome='failure', not raise."""

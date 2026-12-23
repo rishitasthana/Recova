@@ -8,7 +8,6 @@ tests/test_new_features.py — Integration and unit tests for new ReCova feature
   - payment.captured webhook recovery resolution
 """
 
-import json
 from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient

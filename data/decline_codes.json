@@ -3,7 +3,7 @@
     "insufficient_funds": {"class":"soft","subtype":"insufficient_funds","permanent":false,"messages":["Insufficient funds","Balance too low, try after payday","Not enough available balance"]},
     "issuer_unavailable": {"class":"soft","subtype":"issuer_unavailable","permanent":false,"messages":["Issuer temporarily unavailable","Bank service timed out","Try again later"]},
     "network_error": {"class":"soft","subtype":"network_error","permanent":false,"messages":["Network error","Connection interrupted","Gateway timeout"]},
-    "do_not_honor": {"class":"soft","subtype":"do_not_honor","permanent":false,"messages":["Do not honor","Issuer declined","Payment not approved"]},
+    "do_not_honor": {"class":"hard","subtype":"do_not_honor","permanent":false,"messages":["Do not honor","Issuer declined","Payment not approved"]},
     "authentication_failed": {"class":"soft","subtype":"authentication_failed","permanent":false,"messages":["Authentication failed","3DS verification needed"]},
     "velocity_limit": {"class":"soft","subtype":"velocity_limit","permanent":false,"messages":["Velocity limit reached","Too many attempts"]},
     "card_expired": {"class":"hard","subtype":"card_expired","permanent":false,"messages":["Expired card","Card validity ended"]},

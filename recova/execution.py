@@ -16,13 +16,17 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional
 
-from recova.gateway.simulated import SimulatedGateway
+from recova.gateway.simulated import PaymentContext, SimulatedGateway
 
 from recova import db
 
 logger = logging.getLogger(__name__)
 
 _gateway = SimulatedGateway(seed=0)
+
+
+def _get_simulated_gateway() -> SimulatedGateway:
+    return _gateway
 
 
 def execute(decision_id: int) -> Optional[int]:
@@ -69,12 +73,35 @@ def execute(decision_id: int) -> Optional[int]:
 
 def _execute_retry(decision_id: int, decision: dict, event: dict) -> int:
     """Run a deterministic offline retry through the simulated gateway."""
-    result = _gateway.retry_payment(event.get("payment_id") or str(event["id"]))
+    context = PaymentContext(
+        decline_subtype=(event.get("error_code") or "unknown").lower(),
+        amount=event.get("amount") or 0,
+        retry_count=db.get_retry_count(event.get("subscription_id") or ""),
+        day_of_month=datetime.now(timezone.utc).day,
+        customer_segment=_customer_segment(event.get("customer_id")),
+    )
+    if decision.get("retry_at"):
+        try:
+            retry_at = datetime.fromisoformat(decision["retry_at"])
+            context = PaymentContext(**{**context.__dict__,
+                                        "retry_delay_days": max(0, (retry_at - datetime.now(timezone.utc)).days)})
+        except (TypeError, ValueError):
+            pass
+    result = _get_simulated_gateway().retry_payment(event.get("payment_id") or str(event["id"]), context)
+    outcome = "success" if result["recovered"] else "failure"
     return db.insert_action_log({
         "decision_id": decision_id, "action_type": decision["decision"],
-        "payload": json.dumps(result), "outcome": result["status"],
+        "payload": json.dumps(result), "outcome": outcome,
         "outcome_detail": "Offline simulated gateway result",
     })
+
+
+def _customer_segment(customer_id: str | None) -> str:
+    if not customer_id:
+        return "standard"
+    with db.get_connection() as conn:
+        row = conn.execute("SELECT segment FROM sim_customers WHERE customer_id = ?", (customer_id,)).fetchone()
+    return row["segment"] if row else "standard"
 
 
 # ─────────────────────────────────────────────────────────────────────────────

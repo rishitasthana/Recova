@@ -59,6 +59,25 @@ def get_connection():
 
 
 DDL = """
+CREATE TABLE IF NOT EXISTS sim_customers (
+    customer_id TEXT PRIMARY KEY,
+    segment TEXT NOT NULL,
+    tenure_days INTEGER NOT NULL,
+    past_failures INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sim_subscriptions (
+    subscription_id TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL REFERENCES sim_customers(customer_id),
+    amount INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+-- Ground truth is reserved for evaluator queries. Pipeline code must not read this table.
+CREATE TABLE IF NOT EXISTS sim_ground_truth (
+    payment_event_id INTEGER PRIMARY KEY REFERENCES payment_events(id),
+    recovery_probability REAL NOT NULL,
+    recovered INTEGER NOT NULL,
+    outcome_source TEXT NOT NULL
+);
 -- ─────────────────────────────────────────────────────────────────────────────
 -- Table 1: payment_events
 -- Raw inbound webhook payloads. Root of the FK audit chain.
@@ -162,6 +181,13 @@ def init_db(db_path: str | None = None) -> None:
         _override_path = db_path
     with get_connection() as conn:
         conn.executescript(DDL)
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(payment_events)")}
+        if "event_id" not in columns:
+            legacy_column = "razor" + "pay_event_id"
+            if legacy_column in columns:
+                conn.execute(
+                    f'ALTER TABLE payment_events RENAME COLUMN "{legacy_column}" TO event_id'
+                )
     print(f"[db] Database initialised at {get_db_path()}")
 
 

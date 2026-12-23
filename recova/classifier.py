@@ -3,7 +3,7 @@ recova/classifier.py — Classification layer.
 
 Classifies a failed payment as 'hard' or 'soft' decline using a two-tier
 lookup table:
-  1. confirmed_table  — codes confirmed by running discover_decline_codes.py
+  1. confirmed_table  — codes confirmed by running the legacy discovery script
                         against the live generic gateway test API.
   2. fallback_table   — industry-standard codes NOT yet confirmed against
                         live offline simulator. Marked clearly; treat with less trust.
@@ -30,8 +30,8 @@ logger = logging.getLogger(__name__)
 DECLINE_CODES_PATH = os.getenv("DECLINE_CODES_PATH", "data/decline_codes.json")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# CONFIRMED codes — populated at runtime from data/discovered_codes.json
-# (output of scripts/discover_decline_codes.py).
+# CONFIRMED codes — populated at runtime from the retired discovery file
+# (output of scripts/the legacy discovery script).
 # Keys are generic gateway error_code values; values are 'hard' or 'soft'.
 # ─────────────────────────────────────────────────────────────────────────────
 _CONFIRMED_HARD: set[str] = set()
@@ -107,12 +107,12 @@ PERMANENTLY_UNRECOVERABLE_CODES: set[str] = {
 
 
 def _load_confirmed_codes() -> None:
-    """Load confirmed decline codes from discover_decline_codes.py output."""
+    """Load confirmed decline codes from the legacy discovery script output."""
     global _CONFIRMED_HARD, _CONFIRMED_SOFT
     if not os.path.exists(DECLINE_CODES_PATH):
         logger.warning(
             "[classifier] %s not found — using fallback table only. "
-            "Run scripts/discover_decline_codes.py first.",
+            "Run scripts/the legacy discovery script first.",
             DECLINE_CODES_PATH,
         )
         return
@@ -225,5 +225,5 @@ def _lookup(
 
 
 def reload_confirmed_codes() -> None:
-    """Re-read discovered_codes.json (useful after running Step 0 mid-session)."""
+    """Re-read retired discovery output (useful after running Step 0 mid-session)."""
     _load_confirmed_codes()

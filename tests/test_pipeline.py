@@ -17,14 +17,13 @@ Tests the full process_failed_payment() orchestration end-to-end:
     - execution.execute raises → result.error, both upstream ids preserved
 
 All tests use the test_db fixture (isolated temp DB).
-Razorpay API calls in the retry execution branch are mocked offline.
+generic gateway API calls in the retry execution branch are mocked offline.
 """
 
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -61,16 +60,10 @@ def _insert_event(
     return event_id
 
 
-def _mock_razorpay():
-    """Return a mock Razorpay client that always succeeds on order.create."""
-    client = MagicMock()
-    client.order.create.return_value = {
-        "id": "order_pipe_mock",
-        "status": "created",
-        "amount": 99900,
-    }
-    return client
-
+def _mock_gateway():
+    """Return a seeded offline simulated gateway."""
+    from recova.gateway.simulated import SimulatedGateway
+    return SimulatedGateway(seed=17)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Happy path
@@ -90,7 +83,7 @@ class TestPipelineHappyPath:
 
         event_id = _insert_event(db_module, error_code="insufficient_funds", unique_suffix="allids")
 
-        with patch.object(execution, "_get_razorpay_client", return_value=_mock_razorpay()):
+        with patch.object(execution, "_get_simulated_gateway", return_value=_mock_gateway()):
             result = process_failed_payment(event_id)
 
         assert result.error is None, f"Unexpected pipeline error: {result.error}"
@@ -110,7 +103,7 @@ class TestPipelineHappyPath:
 
         event_id = _insert_event(db_module, error_code="card_blacklisted", unique_suffix="chain")
 
-        with patch.object(execution, "_get_razorpay_client", return_value=_mock_razorpay()):
+        with patch.object(execution, "_get_simulated_gateway", return_value=_mock_gateway()):
             result = process_failed_payment(event_id)
 
         assert result.error is None
@@ -141,7 +134,7 @@ class TestPipelineHappyPath:
 
         event_id = _insert_event(db_module, error_code="insufficient_funds", unique_suffix="soft_cls")
 
-        with patch.object(execution, "_get_razorpay_client", return_value=_mock_razorpay()):
+        with patch.object(execution, "_get_simulated_gateway", return_value=_mock_gateway()):
             result = process_failed_payment(event_id)
 
         cls_row = db_module.get_classification(result.classification_id)
@@ -352,3 +345,8 @@ class TestPipelineErrorPropagation:
         dec_row = db_module.get_decision(result.decision_id)
         assert dec_row is not None
         assert dec_row["rule_triggered"] is not None
+
+
+def test_simulated_dataset_is_deterministic():
+    from scripts.generate_sim_data import generate_data
+    assert generate_data(20, 7) == generate_data(20, 7)

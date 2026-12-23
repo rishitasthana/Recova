@@ -13,7 +13,6 @@ data/recova.db.
 import sys
 from pathlib import Path
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -352,3 +351,14 @@ class TestRulePrecedenceWithDB:
             f"Expected rule_3_hard_other_remind for fresh non-permanent hard decline, "
             f"got '{row['rule_triggered']}'."
         )
+
+
+def test_duplicate_event_id_is_ignored_by_rowcount(test_db):
+    import recova.db as db_module
+    event = {"event_id": "evt_duplicate_rowcount", "payment_id": "pay_1",
+             "subscription_id": "sub_1", "status": "failed", "raw_payload": "{}"}
+    assert db_module.insert_payment_event(event) is not None
+    assert db_module.insert_payment_event(event) is None
+    with db_module.get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM payment_events WHERE event_id = ?",
+                            (event["event_id"],)).fetchone()[0] == 1

@@ -12,7 +12,6 @@ USAGE:
   streamlit run dashboard/app.py
 """
 
-import csv
 import io
 import json
 import os
@@ -37,9 +36,7 @@ from recova.decision_engine import (
     LOW_RISK_RETRY_THRESHOLD_PAISE,
     MAX_RETRIES,
     NO_CONTACT_AFTER_DAYS,
-    PERMANENTLY_UNRECOVERABLE_CODES,
     RETRY_BACKOFF_HOURS,
-    RULES,
 )
 from recova.pipeline import process_failed_payment
 
@@ -822,7 +819,7 @@ with tab5:
                 mime="application/json",
                 use_container_width=True,
             )
-            st.caption(f"Contains full JSON payloads and foreign-key references.")
+            st.caption("Contains full JSON payloads and foreign-key references.")
 
         st.markdown("---")
         st.markdown("#### Raw Event Inspection")
