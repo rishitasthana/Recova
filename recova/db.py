@@ -62,14 +62,14 @@ DDL = """
 -- ─────────────────────────────────────────────────────────────────────────────
 -- Table 1: payment_events
 -- Raw inbound webhook payloads. Root of the FK audit chain.
--- razorpay_event_id has a UNIQUE constraint — webhook idempotency guard.
+-- event_id has a UNIQUE constraint — webhook idempotency guard.
 -- A duplicate delivery is caught here and skipped, never processed twice.
 -- ─────────────────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS payment_events (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-    razorpay_event_id   TEXT    NOT NULL UNIQUE,  -- idempotency key
+    event_id   TEXT    NOT NULL UNIQUE,  -- idempotency key
     payment_id          TEXT,
-    subscription_id     TEXT,
+    subscription_id     TEXT    NOT NULL,
     customer_id         TEXT,
     amount              INTEGER,                  -- in paise (1 INR = 100 paise)
     currency            TEXT    DEFAULT 'INR',
@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS payment_events (
     error_reason        TEXT,
     error_source        TEXT,
     error_step          TEXT,
-    raw_payload         TEXT,                     -- full JSON from Razorpay
+    raw_payload         TEXT,                     -- full JSON from generic gateway
     created_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -192,18 +192,18 @@ def get_retry_count(subscription_id: str) -> int:
 def insert_payment_event(event_data: dict) -> int | None:
     """
     Insert a payment event. Returns the new row id, or None if duplicate.
-    The UNIQUE constraint on razorpay_event_id is the idempotency guard.
+    The UNIQUE constraint on event_id is the idempotency guard.
     """
     sql = """
         INSERT OR IGNORE INTO payment_events
-            (razorpay_event_id, payment_id, subscription_id, customer_id,
+            (event_id, payment_id, subscription_id, customer_id,
              amount, currency, status, error_code, error_description,
              error_reason, error_source, error_step, raw_payload)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
     with get_connection() as conn:
         cur = conn.execute(sql, (
-            event_data.get("razorpay_event_id"),
+            event_data.get("event_id"),
             event_data.get("payment_id"),
             event_data.get("subscription_id"),
             event_data.get("customer_id"),

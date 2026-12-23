@@ -2,8 +2,8 @@
 api/main.py — FastAPI application: webhook receiver + read endpoints.
 
 Webhook idempotency:
-  Razorpay can redeliver the same webhook. The UNIQUE constraint on
-  payment_events.razorpay_event_id catches duplicates at the DB layer.
+  generic gateway can redeliver the same webhook. The UNIQUE constraint on
+  payment_events.event_id catches duplicates at the DB layer.
   db.insert_payment_event() returns None for a duplicate; the endpoint
   returns 200 immediately without reprocessing.
 
@@ -36,7 +36,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET", "")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 
 
 @asynccontextmanager
@@ -50,7 +50,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="ReCova — AI Revenue Recovery Agent",
-    description="Detects, classifies, and recovers failed Razorpay subscription payments.",
+    description="Detects, classifies, and recovers failed generic gateway subscription payments.",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -69,11 +69,11 @@ app.add_middleware(
 
 def _verify_webhook_signature(body: bytes, signature: str, secret: str) -> bool:
     """
-    Verify Razorpay webhook signature.
+    Verify generic gateway webhook signature.
     HMAC-SHA256 of the raw request body using the webhook secret.
     """
     if not secret:
-        logger.warning("[webhook] RAZORPAY_WEBHOOK_SECRET not set — skipping signature check")
+        logger.warning("[webhook] WEBHOOK_SECRET not set — skipping signature check")
         return True  # allow in dev mode
     expected = hmac.new(
         key=secret.encode("utf-8"),
@@ -84,7 +84,7 @@ def _verify_webhook_signature(body: bytes, signature: str, secret: str) -> bool:
 
 
 def _extract_event_data(event_type: str, payload: dict, raw_body: str) -> dict:
-    """Extract structured fields from a Razorpay webhook payload."""
+    """Extract structured fields from a generic gateway webhook payload."""
     payment = payload.get("payment", {}).get("entity", {})
     subscription = payload.get("subscription", {}).get("entity", {})
 
@@ -97,7 +97,7 @@ def _extract_event_data(event_type: str, payload: dict, raw_body: str) -> dict:
     }
 
     return {
-        "razorpay_event_id": payload.get("id") or f"evt_{payment.get('id', 'unknown')}",
+        "event_id": payload.get("id") or f"evt_{payment.get('id', 'unknown')}",
         "payment_id": payment.get("id"),
         "subscription_id": (
             payment.get("subscription_id")
@@ -129,16 +129,16 @@ async def health():
 @app.post("/webhook", tags=["webhook"])
 async def receive_webhook(request: Request):
     """
-    Razorpay webhook receiver.
+    generic gateway webhook receiver.
 
     Handles:
       - payment.failed   → classify → decide → execute recovery action
       - payment.captured → record only (for comparison/metrics)
 
-    Returns 200 immediately in all cases (Razorpay will retry on non-2xx).
+    Returns 200 immediately in all cases (generic gateway will retry on non-2xx).
     """
     body = await request.body()
-    signature = request.headers.get("X-Razorpay-Signature", "")
+    signature = request.headers.get("X-Webhook-Signature", "")
 
     if not _verify_webhook_signature(body, signature, WEBHOOK_SECRET):
         logger.warning("[webhook] Invalid signature — rejected")
@@ -157,26 +157,28 @@ async def receive_webhook(request: Request):
         return Response(status_code=200)
 
     event_data = _extract_event_data(event_type, payload, body.decode("utf-8"))
+    if not event_data.get("subscription_id"):
+        raise HTTPException(status_code=422, detail="subscription_id is required")
 
     # Insert — returns None if this is a duplicate delivery
     event_id = db.insert_payment_event(event_data)
     if event_id is None:
         logger.info(
             "[webhook] Duplicate event %s — skipped",
-            event_data["razorpay_event_id"],
+            event_data["event_id"],
         )
         return {"status": "duplicate", "skipped": True}
 
     logger.info(
         "[webhook] Stored event %s (type=%s payment=%s)",
-        event_data["razorpay_event_id"], event_type, event_data["payment_id"],
+        event_data["event_id"], event_type, event_data["payment_id"],
     )
 
     # Process failed payments through the full pipeline
     if event_type == "payment.failed":
         result = process_failed_payment(event_id)
         if result.error:
-            # Pipeline error is logged but we still return 200 so Razorpay doesn't retry
+            # Pipeline error is logged but we still return 200 so generic gateway doesn't retry
             logger.error("[webhook] Pipeline error for event %d: %s", event_id, result.error)
         return {
             "status": "processed",
@@ -226,9 +228,9 @@ async def simulate_event(payload: dict):
     """
     import uuid
     payment_id = payload.get("payment_id") or f"pay_sim_{uuid.uuid4().hex[:14]}"
-    razorpay_event_id = payload.get("razorpay_event_id") or f"evt_sim_{uuid.uuid4().hex[:14]}"
+    event_id = payload.get("event_id") or f"evt_sim_{uuid.uuid4().hex[:14]}"
     event_data = {
-        "razorpay_event_id": razorpay_event_id,
+        "event_id": event_id,
         "payment_id": payment_id,
         "subscription_id": payload.get("subscription_id") or f"sub_sim_{uuid.uuid4().hex[:8]}",
         "customer_id": payload.get("customer_id") or "cust_sim_user",

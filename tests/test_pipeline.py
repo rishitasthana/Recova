@@ -43,7 +43,7 @@ def _insert_event(
 ) -> int:
     """Insert one payment_events row and return its id."""
     event_id = db_module.insert_payment_event({
-        "razorpay_event_id": f"evt_pipe_{unique_suffix}",
+        "event_id": f"evt_pipe_{unique_suffix}",
         "payment_id": f"pay_pipe_{unique_suffix}",
         "subscription_id": f"sub_pipe_{unique_suffix}",
         "customer_id": "cust_pipe_001",
@@ -193,14 +193,14 @@ class TestPipelineHappyPath:
 
     def test_pipeline_deduplicates_via_event_id(self, test_db):
         """
-        Inserting the same razorpay_event_id twice via insert_payment_event
+        Inserting the same event_id twice via insert_payment_event
         returns None on the second call. This ensures the idempotency guard
         works at the DB layer (pipeline is not called twice for same event).
         """
         import recova.db as db_module
 
         event_data = {
-            "razorpay_event_id": "evt_dedup_001",
+            "event_id": "evt_dedup_001",
             "payment_id": "pay_dedup_001",
             "subscription_id": "sub_dedup_001",
             "customer_id": "cust_dedup_001",

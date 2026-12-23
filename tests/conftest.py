@@ -72,7 +72,7 @@ def sample_payment_event(test_db):
     import recova.db as db_module
 
     event_id = db_module.insert_payment_event({
-        "razorpay_event_id": "evt_conftest_001",
+        "event_id": "evt_conftest_001",
         "payment_id": "pay_conftest_001",
         "subscription_id": "sub_conftest_001",
         "customer_id": "cust_conftest_001",

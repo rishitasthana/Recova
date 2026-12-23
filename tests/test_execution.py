@@ -44,7 +44,7 @@ def _build_full_chain(
     """
     uid = unique_suffix or f"{decision_type}_{error_code}"
     event_id = db_module.insert_payment_event({
-        "razorpay_event_id": f"evt_exec_{uid}",
+        "event_id": f"evt_exec_{uid}",
         "payment_id": f"pay_exec_{uid}",
         "subscription_id": subscription_id,
         "customer_id": "cust_exec_001",

@@ -5,7 +5,7 @@ Takes a decision_id, performs the appropriate action, and writes the result
 to actions_log. Every branch writes something to the log — there are no
 silent no-ops.
 
-retry_now / retry_scheduled: calls Razorpay API to create a new payment order.
+retry_now / retry_scheduled: runs through an offline simulated gateway.
 send_reminder:               builds a realistic mock email payload and logs it.
 escalate_promise_to_pay:     builds a mock escalation ticket and logs it.
 stop:                        logs the stop reason, no API calls.
@@ -13,25 +13,16 @@ stop:                        logs the stop reason, no API calls.
 
 import json
 import logging
-import os
 from datetime import datetime, timezone
 from typing import Optional
 
-import razorpay
+from recova.gateway.simulated import SimulatedGateway
 
 from recova import db
 
 logger = logging.getLogger(__name__)
 
-RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "")
-RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "")
-
-# Receipt prefix for Razorpay orders created by ReCova
-RECEIPT_PREFIX = "recova_retry"
-
-
-def _get_razorpay_client() -> razorpay.Client:
-    return razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
+_gateway = SimulatedGateway(seed=0)
 
 
 def execute(decision_id: int) -> Optional[int]:
@@ -77,62 +68,12 @@ def execute(decision_id: int) -> Optional[int]:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _execute_retry(decision_id: int, decision: dict, event: dict) -> int:
-    """
-    Attempt to re-charge by creating a new Razorpay order for the same amount
-    and linking it back to the subscription.
-
-    In Razorpay test mode a new order is the closest equivalent to re-charging
-    a subscription payment — the subscription's own /charge endpoint is only
-    available in production flows. The order is created with the same amount,
-    currency, and a receipt that encodes the retry context.
-    """
-    amount = event["amount"]
-    currency = event.get("currency", "INR")
-    subscription_id = event.get("subscription_id", "")
-    payment_id = event.get("payment_id", "")
-    decision_type = decision["decision"]
-
-    receipt = f"{RECEIPT_PREFIX}_{decision_id}_{int(datetime.now(timezone.utc).timestamp())}"
-
-    order_payload = {
-        "amount": amount,
-        "currency": currency,
-        "receipt": receipt,
-        "notes": {
-            "recova_decision_id": str(decision_id),
-            "recova_original_payment_id": payment_id,
-            "recova_subscription_id": subscription_id,
-            "recova_action": decision_type,
-        },
-    }
-
-    try:
-        client = _get_razorpay_client()
-        order = client.order.create(data=order_payload)
-        outcome = "success"
-        outcome_detail = json.dumps({
-            "razorpay_order_id": order.get("id"),
-            "status": order.get("status"),
-            "amount": order.get("amount"),
-        })
-        logger.info(
-            "[execution] %s succeeded — order %s for %d %s",
-            decision_type, order.get("id"), amount, currency,
-        )
-    except Exception as exc:
-        outcome = "api_error"
-        outcome_detail = str(exc)
-        logger.warning(
-            "[execution] %s API error for decision %d: %s",
-            decision_type, decision_id, exc,
-        )
-
+    """Run a deterministic offline retry through the simulated gateway."""
+    result = _gateway.retry_payment(event.get("payment_id") or str(event["id"]))
     return db.insert_action_log({
-        "decision_id": decision_id,
-        "action_type": decision_type,
-        "payload": json.dumps(order_payload),
-        "outcome": outcome,
-        "outcome_detail": outcome_detail,
+        "decision_id": decision_id, "action_type": decision["decision"],
+        "payload": json.dumps(result), "outcome": result["status"],
+        "outcome_detail": "Offline simulated gateway result",
     })
 
 

@@ -32,7 +32,7 @@ def _insert_retry_action(db_module, subscription_id: str, action_type: str) -> N
     import uuid
 
     event_id = db_module.insert_payment_event({
-        "razorpay_event_id": f"evt_retry_{uuid.uuid4().hex[:12]}",
+        "event_id": f"evt_retry_{uuid.uuid4().hex[:12]}",
         "payment_id": f"pay_retry_{uuid.uuid4().hex[:12]}",
         "subscription_id": subscription_id,
         "customer_id": "cust_retry_001",
@@ -147,7 +147,7 @@ class TestRetryCountDerivation:
         sub_id = "sub_non_retry_actions"
 
         event_id = db_module.insert_payment_event({
-            "razorpay_event_id": "evt_stop_only",
+            "event_id": "evt_stop_only",
             "payment_id": "pay_stop_001",
             "subscription_id": sub_id,
             "customer_id": "cust_stop",
@@ -214,7 +214,7 @@ def _insert_stale_event_with_classification(
     conn.execute("PRAGMA foreign_keys = ON")
     cur = conn.execute(
         """INSERT OR IGNORE INTO payment_events
-           (razorpay_event_id, payment_id, subscription_id, customer_id,
+           (event_id, payment_id, subscription_id, customer_id,
             amount, currency, status, error_code, error_description,
             error_reason, error_source, error_step, raw_payload, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",

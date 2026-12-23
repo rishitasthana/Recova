@@ -282,7 +282,7 @@ class TestWebhookPaymentFailed:
 
     def test_duplicate_event_returns_duplicate_status(self, client):
         """
-        The same razorpay_event_id delivered twice must return
+        The same event_id delivered twice must return
         {"status": "duplicate", "skipped": True} on the second delivery.
         Razorpay can redeliver webhooks; idempotency is a correctness requirement.
         """

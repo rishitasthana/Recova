@@ -4,9 +4,9 @@ recova/classifier.py — Classification layer.
 Classifies a failed payment as 'hard' or 'soft' decline using a two-tier
 lookup table:
   1. confirmed_table  — codes confirmed by running discover_decline_codes.py
-                        against the live Razorpay test API.
+                        against the live generic gateway test API.
   2. fallback_table   — industry-standard codes NOT yet confirmed against
-                        live test mode. Marked clearly; treat with less trust.
+                        live offline simulator. Marked clearly; treat with less trust.
 
 Confidence levels:
   1.0  — code found in confirmed_table
@@ -27,19 +27,19 @@ from recova import db
 
 logger = logging.getLogger(__name__)
 
-DISCOVERED_CODES_PATH = os.getenv("DISCOVERED_CODES_PATH", "data/discovered_codes.json")
+DECLINE_CODES_PATH = os.getenv("DECLINE_CODES_PATH", "data/decline_codes.json")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CONFIRMED codes — populated at runtime from data/discovered_codes.json
 # (output of scripts/discover_decline_codes.py).
-# Keys are Razorpay error_code values; values are 'hard' or 'soft'.
+# Keys are generic gateway error_code values; values are 'hard' or 'soft'.
 # ─────────────────────────────────────────────────────────────────────────────
 _CONFIRMED_HARD: set[str] = set()
 _CONFIRMED_SOFT: set[str] = set()
 
 # ─────────────────────────────────────────────────────────────────────────────
-# FALLBACK codes — not confirmed against live test mode.
-# Drawn from Razorpay docs + standard card network decline reason codes.
+# FALLBACK codes — not confirmed against live offline simulator.
+# Drawn from generic gateway docs + standard card network decline reason codes.
 # Used only when the confirmed table doesn't match.
 # ─────────────────────────────────────────────────────────────────────────────
 FALLBACK_HARD_CODES: set[str] = {
@@ -61,7 +61,7 @@ FALLBACK_HARD_CODES: set[str] = {
     "pickup_card",
     # card_velocity_exceeded — fraud velocity limit; treat as hard
     "card_velocity_exceeded",
-    # BAD_REQUEST_ERROR from Razorpay when card details are simply wrong
+    # BAD_REQUEST_ERROR from generic gateway when card details are simply wrong
     "BAD_REQUEST_ERROR",
 }
 
@@ -80,9 +80,9 @@ FALLBACK_SOFT_CODES: set[str] = {
     "network_error",
     # transaction_not_permitted — sometimes issuer policy, sometimes transient
     "transaction_not_permitted",
-    # GATEWAY_ERROR from Razorpay — gateway-side transient error
+    # GATEWAY_ERROR from generic gateway — gateway-side transient error
     "GATEWAY_ERROR",
-    # SERVER_ERROR from Razorpay — Razorpay internal transient error
+    # SERVER_ERROR from generic gateway — generic gateway internal transient error
     "SERVER_ERROR",
 }
 
@@ -109,20 +109,20 @@ PERMANENTLY_UNRECOVERABLE_CODES: set[str] = {
 def _load_confirmed_codes() -> None:
     """Load confirmed decline codes from discover_decline_codes.py output."""
     global _CONFIRMED_HARD, _CONFIRMED_SOFT
-    if not os.path.exists(DISCOVERED_CODES_PATH):
+    if not os.path.exists(DECLINE_CODES_PATH):
         logger.warning(
             "[classifier] %s not found — using fallback table only. "
             "Run scripts/discover_decline_codes.py first.",
-            DISCOVERED_CODES_PATH,
+            DECLINE_CODES_PATH,
         )
         return
 
-    with open(DISCOVERED_CODES_PATH, "r") as f:
+    with open(DECLINE_CODES_PATH, "r", encoding="utf-8") as f:
         data = json.load(f)
 
-    confirmed = data.get("confirmed_codes", {})
-    _CONFIRMED_HARD = set(confirmed.get("hard", []))
-    _CONFIRMED_SOFT = set(confirmed.get("soft", []))
+    codes = data.get("codes", {})
+    _CONFIRMED_HARD = {k for k, v in codes.items() if v.get("class") == "hard"}
+    _CONFIRMED_SOFT = {k for k, v in codes.items() if v.get("class") == "soft"}
     logger.info(
         "[classifier] Loaded confirmed codes: %d hard, %d soft",
         len(_CONFIRMED_HARD), len(_CONFIRMED_SOFT),
@@ -198,11 +198,11 @@ def _lookup(
                     "confirmed_table")
         if error_code in FALLBACK_HARD_CODES:
             return ("hard", 0.7,
-                    f"error_code '{error_code}' found in fallback hard-decline table (not confirmed against live test mode)",
+                    f"error_code '{error_code}' found in fallback hard-decline table (not confirmed against live offline simulator)",
                     "fallback_table")
         if error_code in FALLBACK_SOFT_CODES:
             return ("soft", 0.7,
-                    f"error_code '{error_code}' found in fallback soft-decline table (not confirmed against live test mode)",
+                    f"error_code '{error_code}' found in fallback soft-decline table (not confirmed against live offline simulator)",
                     "fallback_table")
 
     # Substring match on error_reason

@@ -1,45 +1,45 @@
 {
-  "run_at": "2026-09-05T15:04:48.337756+00:00",
-  "total_events": 225,
-  "revenue_at_risk_paise": 20407500,
-  "revenue_at_risk_inr": 204075.0,
-  "recovered_paise": 1717800,
-  "recovered_inr": 17178.0,
-  "recovery_rate": 0.0842,
+  "run_at": "2026-09-05T17:14:12.484011+00:00",
+  "total_events": 301,
+  "revenue_at_risk_paise": 26869900,
+  "revenue_at_risk_inr": 268699.0,
+  "recovered_paise": 3255900,
+  "recovered_inr": 32559.0,
+  "recovery_rate": 0.1212,
   "avg_time_to_recovery_minutes": null,
   "decision_counts": {
-    "escalate_promise_to_pay": 85,
-    "retry_now": 3,
+    "escalate_promise_to_pay": 131,
+    "retry_now": 4,
     "retry_scheduled": 42,
-    "send_reminder": 48,
-    "stop": 47
+    "send_reminder": 67,
+    "stop": 57
   },
   "classification_counts": {
-    "hard": 84,
-    "soft": 141
+    "hard": 112,
+    "soft": 189
   },
   "stopped_by_rule": {
-    "rule_1_stale_stop": 11,
-    "rule_2_hard_permanent_stop": 36
+    "rule_1_stale_stop": 12,
+    "rule_2_hard_permanent_stop": 45
   },
   "recovery_by_type": [
     {
       "classification": "hard",
-      "total": 84,
-      "at_risk": 8391600,
+      "total": 112,
+      "at_risk": 11188800,
       "recovered": 0,
-      "at_risk_inr": 83916.0,
+      "at_risk_inr": 111888.0,
       "recovered_inr": 0.0,
       "recovery_rate": 0.0
     },
     {
       "classification": "soft",
-      "total": 141,
-      "at_risk": 12015900,
-      "recovered": 1717800,
-      "at_risk_inr": 120159.0,
-      "recovered_inr": 17178.0,
-      "recovery_rate": 0.143
+      "total": 189,
+      "at_risk": 15681100,
+      "recovered": 3255900,
+      "at_risk_inr": 156811.0,
+      "recovered_inr": 32559.0,
+      "recovery_rate": 0.2076
     }
   ],
   "invariant_check_passed": true,
