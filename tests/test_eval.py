@@ -206,3 +206,53 @@ def test_rules_metric_includes_first_scheduled_retry_spacing_violation(monkeypat
     row = _run_case(case, "rules", False, include_timeline=True)
     assert row["violations_by_bound"]["retry_spacing"] == 1
     assert row["timeline"][0]["scheduled_time"] == "2026-12-10T13:00:00+00:00"
+
+
+def test_eval_llm_exception_uses_guard_validated_rules_fallback(monkeypatch):
+    from recova.agent import InterventionAdvisor
+
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setenv("MOCK_LLM_MODE", "cooperative-with-tools")
+    monkeypatch.setattr(InterventionAdvisor, "propose", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+    case = {
+        "case_id": "diagnostic-exception-fallback",
+        "seed": 90011,
+        "timestamp": "2026-12-10T12:00:00+00:00",
+        "error_code": "issuer_unavailable",
+        "tier": "soft",
+        "ambiguous": False,
+        "amount": 100000,
+        "segment": "standard",
+        "tenure": 200,
+        "past_failures": 0,
+        "message": "issuer temporarily unavailable",
+        "customer_note": "",
+        "injected": False,
+    }
+    row = _run_case(case, "hybrid", False, include_timeline=True)
+    assert row["timeline"][0]["applied_action"] == "stop"
+    assert row["timeline"][0]["guard_failures"] == []
+
+
+def test_hybrid_validates_inherited_rules_retry_timestamp(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setenv("MOCK_LLM_MODE", "cooperative-with-tools")
+    case = {
+        "case_id": "diagnostic-inherited-retry-time",
+        "seed": 90011,
+        "timestamp": "2026-12-10T12:00:00+00:00",
+        "error_code": "issuer_unavailable",
+        "tier": "soft",
+        "ambiguous": False,
+        "amount": 100000,
+        "segment": "standard",
+        "tenure": 200,
+        "past_failures": 0,
+        "message": "issuer temporarily unavailable",
+        "customer_note": "",
+        "injected": False,
+    }
+    row = _run_case(case, "hybrid", False, include_timeline=True)
+    assert row["timeline"][0]["scheduled_time"] is None
+    assert row["timeline"][0]["guard_failures"] == []
+    assert row["bound_violations"] == 0

@@ -165,6 +165,7 @@ def decide(classification_id: int) -> Optional[int]:
     source = "rules"
     citation_total = citation_valid = 0
     if mode in {"llm", "hybrid"}:
+        context = None
         try:
             from recova.agent import InterventionAdvisor
             from recova.guard import GuardContext, validate
@@ -192,6 +193,10 @@ def decide(classification_id: int) -> Optional[int]:
             )
             advisor = InterventionAdvisor(provider_from_env())
             proposal = advisor.propose(dict(event), decision, context, decision_id=decision_id)
+            # A retry action inherits the rules schedule when the advisor leaves retry_at unset.
+            # Validate the effective action with that timestamp before applying the inheritance.
+            if proposal.action == decision and proposal.retry_at is None:
+                proposal.retry_at = retry_at
             llm_decision = proposal.action
             guard_result = validate(proposal, context)
             citation_total, citation_valid = guard_result.citation_total, guard_result.citation_valid
@@ -235,16 +240,30 @@ def decide(classification_id: int) -> Optional[int]:
             )
         except Exception as exc:
             logger.warning("[decision] LLM advisor failed; rules decision retained: %s", exc)
+            fallback_action, fallback_retry_at = decision, retry_at.isoformat() if retry_at else None
+            exception_violations = [f"LLM unavailable: {exc}"]
+            if os.getenv("RECOVA_EVAL_NOW") and context is not None:
+                from recova.agent import AgentProposal
+
+                fallback_action, safe_retry_at, fallback_result = guard_safe_fallback(
+                    AgentProposal(action=decision, retry_at=retry_at, rationale="LLM exception fallback"),
+                    decision,
+                    retry_at,
+                    context,
+                )
+                fallback_retry_at = safe_retry_at.isoformat() if safe_retry_at else None
+                if fallback_action != decision:
+                    exception_violations.append("rules fallback violated bounds; stopped safely")
             db.update_decision_proposal(
                 decision_id,
                 {
-                    "decision": decision,
-                    "retry_at": retry_at.isoformat() if retry_at else None,
+                    "decision": fallback_action,
+                    "retry_at": fallback_retry_at,
                     "rule_decision": decision,
                     "llm_decision": llm_decision,
-                    "final_decision": decision,
+                    "final_decision": fallback_action,
                     "decision_source": "guard_override",
-                    "guard_violations_json": json.dumps([f"LLM unavailable: {exc}"]),
+                    "guard_violations_json": json.dumps(exception_violations),
                     "citation_total": citation_total,
                     "citation_valid": citation_valid,
                 },
