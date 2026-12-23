@@ -49,3 +49,4 @@ data/*.sqlite
 # Local Python environment and deterministic generated simulator datasets
 .venv/
 data/sim_data_seed_*.json
+data/llm_cache/

@@ -13,6 +13,7 @@ stop:                        logs the stop reason, no API calls.
 
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -158,6 +159,22 @@ This is an automated message from ReCova — AI Revenue Recovery.
             "rule_triggered": decision["rule_triggered"],
         },
     }
+
+    if os.getenv("DECISION_MODE", "rules").lower() in {"llm", "hybrid"}:
+        try:
+            from recova.llm.providers import provider_from_env
+            from recova.messages import generate_message
+
+            provider = provider_from_env()
+            segment = _customer_segment(event.get("customer_id"))
+            payload["dunning_messages"] = {
+                channel: generate_message(provider, channel, first_name="there", segment=segment,
+                                          amount_text=f"subscription payment {amount_inr:.2f}",
+                                          event_id=event["id"]).model_dump()
+                for channel in ("email", "sms", "crm_ticket")
+            }
+        except Exception as exc:
+            logger.warning("[execution] Message generator failed; existing template retained: %s", exc)
 
     logger.info(
         "[execution] send_reminder logged for decision %d (customer %s)",

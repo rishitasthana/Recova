@@ -42,7 +42,7 @@ class PaymentEventRecord(PaymentEventIn):
 # ─────────────────────────────────────────────────────────────────────────────
 
 ClassificationType = Literal["hard", "soft", "unknown"]
-LookupSource = Literal["confirmed_table", "fallback_table", "reason_substring", "default"]
+LookupSource = Literal["confirmed_table", "fallback_table", "reason_substring", "default", "llm", "llm_fallback"]
 
 class ClassificationRecord(BaseModel):
     id: int

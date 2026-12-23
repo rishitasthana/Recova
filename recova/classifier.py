@@ -24,6 +24,8 @@ import logging
 from typing import Optional
 
 from recova import db
+from pydantic import BaseModel, Field
+from typing import Literal
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +155,35 @@ def classify(event_id: int) -> Optional[int]:
     error_reason: Optional[str] = (event["error_reason"] or "").lower()
 
     classification, confidence, reason, lookup_source = _lookup(error_code, error_reason)
+    mode = os.getenv("DECISION_MODE", "rules").lower()
+    if lookup_source == "default" and mode in {"llm", "hybrid"}:
+        try:
+            from recova.llm.providers import provider_from_env
+
+            class DeclineOutput(BaseModel):
+                classification: Literal["hard", "soft"]
+                subtype: str
+                confidence: float = Field(ge=0, le=1)
+                rationale: str
+
+            provider = provider_from_env()
+            completion = provider.complete_json(
+                "Classify the payment decline as hard or soft. Never infer permanent-stop status.",
+                [{"role": "user", "content": json.dumps({"code": error_code,
+                                                              "message": event["error_description"] or event["error_reason"]})}],
+                DeclineOutput, purpose="decline_classifier", event_id=event_id,
+            )
+            proposed = completion.value
+            if proposed.classification in {"hard", "soft"} and proposed.confidence >= float(os.getenv("LLM_CONFIDENCE_MIN", "0.7")):
+                classification, confidence = proposed.classification, proposed.confidence
+                reason, lookup_source = f"{proposed.subtype}: {proposed.rationale}", "llm"
+            else:
+                classification, confidence, lookup_source = "soft", proposed.confidence, "llm_fallback"
+                reason = "LLM confidence below threshold; defaulted to soft"
+        except Exception as exc:
+            logger.warning("[classifier] LLM tier unavailable: %s", exc)
+            classification, confidence, lookup_source = "soft", 0.5, "llm_fallback"
+            reason = "LLM output invalid or unavailable; defaulted to soft"
 
     row_id = db.insert_classification({
         "payment_event_id": event_id,

@@ -1,6 +1,6 @@
 # ReCova - Hybrid LLM + Rules Payment Recovery Agent
 
-ReCova is an offline-first payment recovery project. The current executable pipeline classifies generic decline codes, applies deterministic rules, simulates gateway actions, and records an SQLite audit trail. `MockProvider` is deterministic scaffolding and is **not a real LLM**. Agent, retrieval, model training, and comparative evaluation work is in progress; no performance results are claimed.
+ReCova is an offline-first payment recovery project. Its pipeline classifies generic decline codes, applies deterministic policy bounds, can request an LLM intervention proposal, simulates gateway actions, and records an SQLite audit trail. Retrieval, model training, and comparative evaluation work remain for later phases; no performance results are claimed.
 
 ## Architecture
 
@@ -15,7 +15,7 @@ flowchart LR
 
 ## Key Design Decisions
 
-- **LLM proposes, rules dispose.** Deterministic policy bounds must remain authoritative when the agent layer is completed.
+- **LLM proposes, rules dispose.** Deterministic rules and the policy guard remain authoritative.
 - Unknown decline codes default to soft, and hard permanent codes are defined deterministically.
 - Event IDs are unique and subscription IDs are required at intake.
 - Simulator behavior and generated data should be seeded for reproducibility.
@@ -31,6 +31,10 @@ streamlit run dashboard/app.py
 ```
 
 No payment gateway credentials are needed. An optional `WEBHOOK_SECRET` enables HMAC-SHA256 request verification.
+
+## LLM configuration
+
+`DECISION_MODE=rules` is the default and keeps the deterministic pipeline. Set `DECISION_MODE=llm` or `hybrid` to enable tier 3 classification and the intervention advisor, still subject to the deterministic guard. `LLM_PROVIDER` accepts `mock`, `openai-compatible`, or `anthropic`; set `LLM_MODEL` and the provider key as needed. `LLM_BASE_URL` supports OpenAI-compatible local servers. `MOCK_LLM_MODE=cooperative|adversarial` selects deterministic test proposals. Mock-provider runs are **not real LLM results**. Responses are cached under `data/llm_cache` by default; set `LLM_CACHE=false` to disable the cache.
 
 ## Evaluation results
 

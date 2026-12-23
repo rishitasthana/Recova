@@ -14,10 +14,13 @@ single source of truth; there is no separate mutable counter.
 """
 
 import logging
+import json
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from recova import db
+from recova.policy_config import HARD_PERMANENT_CODES, MAX_RETRIES as POLICY_MAX_RETRIES, STALE_DAYS
 
 logger = logging.getLogger(__name__)
 
@@ -25,10 +28,10 @@ logger = logging.getLogger(__name__)
 # Top-of-file constants — change these to tune behaviour without touching logic
 # ─────────────────────────────────────────────────────────────────────────────
 
-MAX_RETRIES: int = 3
+MAX_RETRIES: int = POLICY_MAX_RETRIES
 """Maximum retry attempts per subscription before escalating."""
 
-NO_CONTACT_AFTER_DAYS: int = 14
+NO_CONTACT_AFTER_DAYS: int = STALE_DAYS
 """Abandon recovery if the original payment failure is older than this."""
 
 RETRY_BACKOFF_HOURS: list[int] = [1, 24, 72]
@@ -48,12 +51,7 @@ beyond one more bank request).
 
 # Codes that are permanently unrecoverable — must never be retried.
 # These are a subset of hard declines; other hard declines get a reminder.
-PERMANENTLY_UNRECOVERABLE_CODES: frozenset[str] = frozenset({
-    "card_blacklisted",
-    "lost_card",
-    "stolen_card",
-    "pickup_card",
-})
+PERMANENTLY_UNRECOVERABLE_CODES: frozenset[str] = HARD_PERMANENT_CODES
 
 # Hard-decline codes where the fix is user-driven (card update).
 # Default for hard declines not in PERMANENTLY_UNRECOVERABLE_CODES.
@@ -139,7 +137,60 @@ def decide(classification_id: int) -> Optional[int]:
         "retry_at": retry_at.isoformat() if retry_at else None,
         "rule_triggered": rule_triggered,
         "rule_explanation": rule_explanation,
+        "rule_decision": decision,
+        "final_decision": decision,
+        "decision_source": "rules",
     })
+
+    mode = os.getenv("DECISION_MODE", "rules").lower()
+    llm_decision = None
+    violations: list[str] = []
+    source = "rules"
+    if mode in {"llm", "hybrid"}:
+        try:
+            from recova.agent import InterventionAdvisor
+            from recova.guard import GuardContext, validate
+            from recova.llm.providers import provider_from_env
+
+            event_age_days = _event_age_days(event_created_at)
+            with db.get_connection() as conn:
+                contacts = conn.execute(
+                    """SELECT COUNT(*) AS n FROM actions_log WHERE decision_id IN
+                    (SELECT d.id FROM decisions d JOIN classifications c ON c.id=d.classification_id
+                     JOIN payment_events p ON p.id=c.payment_event_id WHERE p.subscription_id=?)
+                    AND action_type IN ('send_reminder','escalate_promise_to_pay')
+                    AND executed_at >= datetime('now','-7 days')""", (subscription_id,),
+                ).fetchone()["n"]
+            context = GuardContext(classification, error_code, retry_count, event_age_days, contacts)
+            advisor = InterventionAdvisor(provider_from_env())
+            proposal = advisor.propose(dict(event), decision, context, decision_id=decision_id)
+            llm_decision = proposal.action
+            guard_result = validate(proposal, context)
+            if not guard_result.allowed:
+                proposal.policy_citations = []
+            if guard_result.allowed:
+                final_decision = proposal.action
+                final_retry_at = proposal.retry_at.isoformat() if proposal.retry_at else (
+                    retry_at.isoformat() if proposal.action == decision and retry_at else None
+                )
+                source = "llm" if mode == "llm" else "hybrid"
+            else:
+                violations = guard_result.violations
+                final_decision, final_retry_at, source = decision, retry_at.isoformat() if retry_at else None, "guard_override"
+            db.update_decision_proposal(decision_id, {
+                "decision": final_decision, "retry_at": final_retry_at,
+                "rule_decision": decision, "llm_decision": llm_decision,
+                "final_decision": final_decision, "decision_source": source,
+                "guard_violations_json": json.dumps(violations),
+            })
+        except Exception as exc:
+            logger.warning("[decision] LLM advisor failed; rules decision retained: %s", exc)
+            db.update_decision_proposal(decision_id, {
+                "decision": decision, "retry_at": retry_at.isoformat() if retry_at else None,
+                "rule_decision": decision, "llm_decision": llm_decision,
+                "final_decision": decision, "decision_source": "guard_override",
+                "guard_violations_json": json.dumps([f"LLM unavailable: {exc}"]),
+            })
 
     logger.info(
         "[decision] classification=%d → %s via %s (retry_count=%d, age=%.1fd)",

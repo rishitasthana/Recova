@@ -78,6 +78,30 @@ CREATE TABLE IF NOT EXISTS sim_ground_truth (
     recovered INTEGER NOT NULL,
     outcome_source TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS llm_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER REFERENCES payment_events(id),
+    purpose TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_hash TEXT NOT NULL,
+    tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0,
+    validated INTEGER NOT NULL,
+    output_json TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS agent_trace (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_id INTEGER REFERENCES decisions(id),
+    step INTEGER NOT NULL,
+    tool TEXT NOT NULL,
+    args_json TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 -- ─────────────────────────────────────────────────────────────────────────────
 -- Table 1: payment_events
 -- Raw inbound webhook payloads. Root of the FK audit chain.
@@ -181,6 +205,20 @@ def init_db(db_path: str | None = None) -> None:
         _override_path = db_path
     with get_connection() as conn:
         conn.executescript(DDL)
+        # Additive migrations keep existing Phase 1 databases readable.
+        decision_columns = {row["name"] for row in conn.execute("PRAGMA table_info(decisions)")}
+        additions = {
+            "rule_decision": "TEXT",
+            "llm_decision": "TEXT",
+            "final_decision": "TEXT",
+            "decision_source": "TEXT NOT NULL DEFAULT 'rules'",
+            "guard_violations_json": "TEXT NOT NULL DEFAULT '[]'",
+        }
+        for column, definition in additions.items():
+            if column not in decision_columns:
+                conn.execute(f"ALTER TABLE decisions ADD COLUMN {column} {definition}")
+        conn.execute("UPDATE decisions SET rule_decision = decision WHERE rule_decision IS NULL")
+        conn.execute("UPDATE decisions SET final_decision = decision WHERE final_decision IS NULL")
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(payment_events)")}
         if "event_id" not in columns:
             legacy_column = "razor" + "pay_event_id"
@@ -285,8 +323,9 @@ def get_classification(classification_id: int) -> sqlite3.Row | None:
 def insert_decision(data: dict) -> int:
     sql = """
         INSERT INTO decisions
-            (classification_id, decision, retry_at, rule_triggered, rule_explanation)
-        VALUES (?, ?, ?, ?, ?)
+            (classification_id, decision, retry_at, rule_triggered, rule_explanation,
+             rule_decision, llm_decision, final_decision, decision_source, guard_violations_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
     with get_connection() as conn:
         cur = conn.execute(sql, (
@@ -295,7 +334,48 @@ def insert_decision(data: dict) -> int:
             data.get("retry_at"),
             data["rule_triggered"],
             data["rule_explanation"],
+            data.get("rule_decision", data["decision"]),
+            data.get("llm_decision"),
+            data.get("final_decision", data["decision"]),
+            data.get("decision_source", "rules"),
+            data.get("guard_violations_json", "[]"),
         ))
+        return cur.lastrowid
+
+
+def update_decision_proposal(decision_id: int, data: dict) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            """UPDATE decisions SET decision = ?, retry_at = ?, rule_decision = ?,
+            llm_decision = ?, final_decision = ?, decision_source = ?, guard_violations_json = ?
+            WHERE id = ?""",
+            (data["decision"], data.get("retry_at"), data.get("rule_decision"),
+             data.get("llm_decision"), data.get("final_decision"),
+             data.get("decision_source", "rules"), data.get("guard_violations_json", "[]"), decision_id),
+        )
+
+
+def log_llm_call(data: dict) -> int:
+    with get_connection() as conn:
+        cur = conn.execute(
+            """INSERT INTO llm_calls
+            (event_id, purpose, provider, model, prompt_hash, tokens_in, tokens_out,
+             latency_ms, cost_usd, validated, output_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (data.get("event_id"), data["purpose"], data["provider"], data["model"],
+             data["prompt_hash"], data.get("tokens_in", 0), data.get("tokens_out", 0),
+             data.get("latency_ms", 0), data.get("cost_usd", 0.0), int(data["validated"]),
+             data.get("output_json")),
+        )
+        return cur.lastrowid
+
+
+def insert_agent_trace(data: dict) -> int:
+    with get_connection() as conn:
+        cur = conn.execute(
+            "INSERT INTO agent_trace (decision_id, step, tool, args_json, result_json) VALUES (?, ?, ?, ?, ?)",
+            (data.get("decision_id"), data["step"], data["tool"], data["args_json"], data["result_json"]),
+        )
         return cur.lastrowid
 
 
