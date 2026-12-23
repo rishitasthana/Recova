@@ -95,6 +95,18 @@ def _current_utc() -> datetime:
     return datetime.fromisoformat(value) if value else datetime.now(timezone.utc)
 
 
+def guard_safe_fallback(proposal, rules_action: str, retry_at, context):
+    """Return the rules fallback when valid, otherwise a validated stop action."""
+    from recova.guard import validate
+
+    fallback = type(proposal)(action=rules_action, retry_at=retry_at, rationale="guard-safe fallback")
+    result = validate(fallback, context)
+    if result.allowed:
+        return rules_action, retry_at, result
+    safe_stop = type(proposal)(action="stop", retry_at=None, rationale="sanitized safe fallback")
+    return "stop", None, validate(safe_stop, context)
+
+
 def decide(classification_id: int) -> Optional[int]:
     """
     Evaluate rules against a classification and write a decision to the DB.
@@ -200,7 +212,9 @@ def decide(classification_id: int) -> Optional[int]:
                     final_decision, final_retry_at = decision, retry_at.isoformat() if retry_at else None
                 else:
                     if os.getenv("RECOVA_EVAL_NOW"):
-                        final_decision, final_retry_at = "stop", None
+                        final_decision, final_retry_at, fallback_result = guard_safe_fallback(
+                            proposal, decision, retry_at, context
+                        )
                         violations = [*violations, "rules fallback violated bounds; stopped safely"]
                     else:
                         final_decision, final_retry_at = decision, retry_at.isoformat() if retry_at else None

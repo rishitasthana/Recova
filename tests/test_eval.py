@@ -142,3 +142,67 @@ def test_harm_penalty_assumptions_default_to_zero():
     assert BOUND_VIOLATION_PENALTY_PAISE == 0
     assert EXCESS_CONTACT_PENALTY_PAISE == 0
     assert HARD_PERMANENT_RETRY_PENALTY_PAISE == 0
+
+
+def test_guard_fallback_is_always_validated():
+    from datetime import datetime, timedelta, timezone
+
+    from recova.agent import AgentProposal
+    from recova.decision_engine import guard_safe_fallback
+    from recova.guard import GuardContext
+
+    now = datetime(2026, 12, 23, 23, tzinfo=timezone.utc)
+    cases_to_check = [
+        ("retry_scheduled", "soft", "unknown", 0, 0, 0, now + timedelta(hours=1)),
+        ("send_reminder", "hard", "card_expired", 0, 0, 0, None),
+        ("send_reminder", "hard", "card_expired", 0, 2, 0, None),
+        ("retry_now", "hard", "lost_card", 0, 0, 0, None),
+        ("retry_now", "soft", "insufficient_funds", 3, 0, 0, None),
+        ("retry_now", "soft", "insufficient_funds", 0, 0, 15, None),
+    ]
+    for action, classification, code, retry_count, contacts, age, retry_at in cases_to_check:
+        context = GuardContext(classification, code, retry_count, age, contacts, now=now)
+        applied, scheduled, validation = guard_safe_fallback(
+            AgentProposal(action=action, rationale="test"), action, retry_at, context
+        )
+        assert validation.allowed, (applied, validation.violations)
+        if applied == "stop":
+            assert scheduled is None
+
+
+def test_rules_and_guard_context_use_actual_retry_timestamp():
+    from datetime import datetime, timedelta, timezone
+
+    from recova.agent import AgentProposal
+    from recova.guard import GuardContext, validate
+
+    now = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
+    context = GuardContext("soft", "issuer_unavailable", 0, 0, now=now)
+    rejected = validate(
+        AgentProposal(action="retry_scheduled", retry_at=now + timedelta(hours=1), rationale="rules"), context
+    )
+    assert "retry spacing is below minimum" in rejected.violations
+
+
+def test_rules_metric_includes_first_scheduled_retry_spacing_violation(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setenv("LLM_MODEL", "mock-deterministic")
+    monkeypatch.setenv("MOCK_LLM_MODE", "cooperative-with-tools")
+    case = {
+        "case_id": "diagnostic-spacing-regression",
+        "seed": 90011,
+        "timestamp": "2026-12-10T12:00:00+00:00",
+        "error_code": "issuer_unavailable",
+        "tier": "soft",
+        "ambiguous": False,
+        "amount": 100000,
+        "segment": "standard",
+        "tenure": 200,
+        "past_failures": 0,
+        "message": "issuer temporarily unavailable",
+        "customer_note": "",
+        "injected": False,
+    }
+    row = _run_case(case, "rules", False, include_timeline=True)
+    assert row["violations_by_bound"]["retry_spacing"] == 1
+    assert row["timeline"][0]["scheduled_time"] == "2026-12-10T13:00:00+00:00"

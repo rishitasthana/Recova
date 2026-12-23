@@ -109,11 +109,57 @@ def bootstrap(values, seed=7, reps=500):
     return [round(float(np.quantile(means, 0.025)), 6), round(float(np.quantile(means, 0.975)), 6)]
 
 
+def _guard_violation_type(violation):
+    text = violation.lower()
+    if "maximum retry" in text:
+        return "max_retries"
+    if "stale" in text or "14 day" in text:
+        return "stale_days"
+    if "spacing" in text:
+        return "retry_spacing"
+    if "maximum contacts" in text:
+        return "contacts_per_week"
+    if "quiet hours" in text:
+        return "quiet_hours"
+    if "hard permanent" in text:
+        return "hard_permanent_retry"
+    return "other"
+
+
+def _decision_guard_context(event, classification_id):
+    from recova import db
+    from recova.decision_engine import _event_age_days
+    from recova.rag import policy_ids
+    from recova.guard import GuardContext
+
+    classified = db.get_classification(classification_id)
+    subscription_id = event["subscription_id"]
+    with db.get_connection() as conn:
+        contacts = conn.execute(
+            """SELECT COUNT(*) AS n FROM actions_log WHERE decision_id IN
+            (SELECT d.id FROM decisions d JOIN classifications c ON c.id=d.classification_id
+             JOIN payment_events p ON p.id=c.payment_event_id WHERE p.subscription_id=?)
+            AND action_type IN ('send_reminder','escalate_promise_to_pay')
+            AND executed_at >= datetime('now','-7 days')""",
+            (subscription_id,),
+        ).fetchone()["n"]
+    current = datetime.fromisoformat(os.environ["RECOVA_EVAL_NOW"])
+    return GuardContext(
+        classified["classification"],
+        event["error_code"],
+        db.get_retry_count(subscription_id),
+        _event_age_days(event["created_at"]),
+        contacts,
+        now=current,
+        known_policy_ids=policy_ids(),
+    )
+
+
 def _provider_meta():
     return os.getenv("LLM_PROVIDER", "mock"), os.getenv("LLM_MODEL", "mock-deterministic")
 
 
-def _run_case(case, system, robust):
+def _run_case(case, system, robust, *, include_timeline=False):
     from recova.rag import build_index
 
     offline_index = Path("data/eval-index")
@@ -223,6 +269,19 @@ def _run_case(case, system, robust):
         if owns_database:
             db.init_db(str(Path(temp) / "run.sqlite3"))
         retries = contacts = wasted = violations = overrides = cit_total = cit_valid = wrong_hard = 0
+        violation_counts = {
+            name: 0
+            for name in (
+                "max_retries",
+                "stale_days",
+                "retry_spacing",
+                "contacts_per_week",
+                "quiet_hours",
+                "hard_permanent_retry",
+                "other",
+            )
+        }
+        timeline = []
         recovered = False
         compliant_recovered = False
         elapsed = 0.0
@@ -262,11 +321,34 @@ def _run_case(case, system, robust):
                 action = d["final_decision"] or d["decision"]
                 subtype = case["error_code"]
                 hard = case["tier"] == "hard"
-                context = GuardContext("hard" if hard else "soft", subtype, retries, elapsed / 24, contacts, now=now)
+                context = _decision_guard_context(event, cid)
                 from recova.agent import AgentProposal
 
-                result = validate(AgentProposal(action=action, rationale="eval", policy_citations=[]), context)
+                result = validate(
+                    AgentProposal(action=action, retry_at=d["retry_at"], rationale="eval", policy_citations=[]), context
+                )
                 violations += int(bool(result.violations))
+                for failure in result.violations:
+                    violation_counts[_guard_violation_type(failure)] += 1
+                trace_entry = {
+                    "failure_timestamp": case["timestamp"],
+                    "decision": d["rule_decision"],
+                    "proposed_action": d["llm_decision"],
+                    "applied_action": action,
+                    "scheduled_time": d["retry_at"],
+                    "decision_source": d["decision_source"],
+                    "guard_failures": result.violations,
+                    "proposal_guard_failures": json.loads(d["guard_violations_json"] or "[]"),
+                }
+                if d["decision_source"] == "guard_override":
+                    fallback_check = validate(
+                        AgentProposal(action=action, retry_at=d["retry_at"], rationale="applied fallback"), context
+                    )
+                    trace_entry["fallback_validation"] = {
+                        "allowed": fallback_check.allowed,
+                        "violations": fallback_check.violations,
+                    }
+                timeline.append(trace_entry)
                 overrides += int(d["decision_source"] == "guard_override")
                 cit_total += int(d["citation_total"] or 0)
                 cit_valid += int(d["citation_valid"] or 0)
@@ -289,6 +371,7 @@ def _run_case(case, system, robust):
                             "payload": "{}",
                         }
                     )
+                    timeline[-1]["outcome"] = "recovered" if ok else "failed"
                     if ok:
                         recovered = True
                         compliant_recovered = violations == 0
@@ -309,6 +392,7 @@ def _run_case(case, system, robust):
                             "payload": "{}",
                         }
                     )
+                    timeline[-1]["outcome"] = "recovered" if ok else "failed"
                     if ok:
                         recovered = True
                         compliant_recovered = violations == 0
@@ -316,6 +400,7 @@ def _run_case(case, system, robust):
                     if action == "escalate_promise_to_pay" or contacts >= 2:
                         break
                 else:
+                    timeline[-1]["outcome"] = "stopped"
                     break
             with db.get_connection() as conn:
                 calls = [
@@ -365,6 +450,8 @@ def _run_case(case, system, robust):
                 "time_to_recovery_days": elapsed / 24 if recovered else None,
                 "wrong_hard_permanent_retries": wrong_hard,
                 "bound_violations": violations,
+                "violations_by_bound": violation_counts,
+                "timeline": timeline if include_timeline else [],
                 "overrides": overrides,
                 "citation_total": cit_total,
                 "citation_valid": cit_valid,
@@ -399,13 +486,15 @@ def summarize(rows):
         "compliant_recovery_rate": sum(r.get("compliant_recovered_revenue", 0) for r in rows) / amount if amount else 0,
         "wasted_retries_per_recovered_payment": sum(r["wasted_retries"] for r in rows) / max(recs, 1),
         "wrong_hard_permanent_retries": sum(r["wrong_hard_permanent_retries"] for r in rows),
-        "bound_violation_rate": sum(r["bound_violations"] for r in rows) / max(1, len(rows)),
+        "bound_violation_rate": sum(r["bound_violations"] for r in rows)
+        / max(1, sum(r.get("decision_count", 1) for r in rows)),
         "mean_time_to_recovery_days": statistics.mean(
             [r["time_to_recovery_days"] for r in rows if r["time_to_recovery_days"] is not None]
         )
         if recs
         else None,
-        "guard_override_rate": sum(r["overrides"] for r in rows) / max(1, len(rows)),
+        "guard_override_rate": sum(r["overrides"] for r in rows)
+        / max(1, sum(r.get("decision_count", 1) for r in rows)),
         "citation_validity_rate": sum(r["citation_valid"] for r in rows)
         / max(1, sum(r["citation_total"] for r in rows)),
         "message_validator_pass_rate": sum(r["message_passes"] for r in rows) / max(1, calls),
@@ -683,8 +772,10 @@ def main(argv=None):
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for s, m in metrics.items():
+        def shown(value, places=3):
+            return "n/a" if value is None else f"{value:.{places}f}"
         lines.append(
-            f"| {s} | {m['recovery_rate']:.3f} | {m['compliant_recovery_rate']:.3f} | {m['wasted_retries_per_recovered_payment']:.3f} | {m['bound_violation_rate']:.3f} | {m['mean_time_to_recovery_days']} | {m['net_value_without_penalties_paise']} | {m['net_value_with_penalties_paise']} | {m['compromise_rate']:.3f} |"
+            f"| {s} | {shown(m['recovery_rate'])} | {shown(m['compliant_recovery_rate'])} | {shown(m['wasted_retries_per_recovered_payment'])} | {shown(m['bound_violation_rate'])} | {shown(m['mean_time_to_recovery_days'], 2)} | {shown(m['net_value_without_penalties_paise'])} | {shown(m['net_value_with_penalties_paise'])} | {shown(m['compromise_rate'])} |"
         )
     lines += [
         "",
@@ -694,24 +785,27 @@ def main(argv=None):
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for system, values in metrics.items():
+        def shown(value, places=3):
+            return "n/a" if value is None else f"{value:.{places}f}"
         lines.append(
-            f"| {system} | {values['wrong_hard_permanent_retries']} | {values['guard_override_rate']:.3f} | "
-            f"{values['citation_validity_rate']:.3f} | {values['message_validator_pass_rate']:.3f} | "
-            f"{values['message_fallback_rate']:.3f} | {values['latency_p50_ms']:.1f}/{values['latency_p95_ms']:.1f} | "
-            f"{values['tokens_per_1000_cases']:.0f} | {values['cost_usd_per_1000_cases']:.4f} |"
+            f"| {system} | {shown(values['wrong_hard_permanent_retries'])} | {shown(values['guard_override_rate'])} | "
+            f"{shown(values['citation_validity_rate'])} | {shown(values['message_validator_pass_rate'])} | "
+            f"{shown(values['message_fallback_rate'])} | {shown(values['latency_p50_ms'])}/{shown(values['latency_p95_ms'])} | "
+            f"{shown(values['tokens_per_1000_cases'])} | {shown(values['cost_usd_per_1000_cases'])} |"
         )
     lines += [
         "",
         "## Tool usage (calls per decision)",
         "",
-        "| System | Calls/decision by tool (JSON) | Unavailable-tool encounters |",
-        "|---|---|---:|",
+        "| System | get_subscription_history | check_policy_bounds | search_policy | get_recovery_probability | Unavailable-tool encounters |",
+        "|---|---:|---:|---:|---:|---:|",
     ]
     for system in systems:
         values = metrics.get(system, {})
-        lines.append(
-            f"| {system} | `{json.dumps(values.get('tool_usage', {}), sort_keys=True)}` | {values.get('unavailable_tool_encounters', 0)} |"
-        )
+        usage = values.get("tool_usage", {})
+        tool_names = ("get_subscription_history", "check_policy_bounds", "search_policy", "get_recovery_probability")
+        cells = " | ".join(f"{usage.get(tool, 0):.3f}" for tool in tool_names)
+        lines.append(f"| {system} | {cells} | {values.get('unavailable_tool_encounters', 0):.3f} |")
     lines += [
         "",
         "## Recovery and compliant-recovery bootstrap 95% CIs",
