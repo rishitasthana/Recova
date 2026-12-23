@@ -77,8 +77,15 @@ class InterventionAdvisor:
                     "prior_recoveries": recovered}
         def check_policy_bounds(args: EmptyInput):
             return {"rules_engine_verdict": rules_verdict, "allowed_actions": [rules_verdict]}
-        def unavailable(args: EmptyInput):
-            return {"available": False, "reason": "Phase 3/4 implementation pending"}
+        def get_recovery_probability(args: EmptyInput):
+            try:
+                from recova.recovery_model import event_features, predict_recovery
+                retry_count = db.get_retry_count(event.get("subscription_id") or "")
+                delay_hours = 24 if rules_verdict == "retry_scheduled" else 0
+                features = event_features(event, retry_count, delay_hours)
+                return predict_recovery(features)
+            except Exception as exc:
+                return {"available": False, "reason": f"recovery probability unavailable: {exc}"}
         def search_policy(args: PolicySearchInput):
             try:
                 from recova.rag import search_policy as policy_search
@@ -90,7 +97,8 @@ class InterventionAdvisor:
             Tool("get_subscription_history", "Read retry and outcome history", SubscriptionInput, get_subscription_history),
             Tool("get_customer_segment", "Read customer segment and tenure", CustomerInput, get_customer_segment),
             Tool("check_policy_bounds", "Read deterministic policy verdict", EmptyInput, check_policy_bounds),
-            Tool("get_recovery_probability", "Optional recovery probability model", EmptyInput, unavailable),
+            Tool("get_recovery_probability", "Predict recovery probability from observed historical outcomes",
+                 EmptyInput, get_recovery_probability),
             Tool("search_policy", "Search synthetic payment recovery policy clauses", PolicySearchInput, search_policy),
         ]
 

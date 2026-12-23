@@ -51,3 +51,6 @@ data/*.sqlite
 data/sim_data_seed_*.json
 data/llm_cache/
 data/index/
+data/recovery_history_*.csv
+models/*.joblib
+models/*.png

@@ -62,6 +62,7 @@ def test_tool_agent_respects_step_cap_traces_and_handles_unavailable_tools(test_
     from recova.rag import build_index
     build_index(index_dir=tmp_path / "idx", embedder_name="hashing")
     monkeypatch.setenv("POLICY_INDEX_DIR", str(tmp_path / "idx"))
+    monkeypatch.setenv("RECOVERY_MODEL_PATH", str(tmp_path / "missing-model.joblib"))
     event_id = db.insert_payment_event({"event_id": "phase2-agent-event", "payment_id": "p-agent",
         "subscription_id": "s-agent", "customer_id": "c-agent", "status": "failed", "amount": 99900,
         "error_code": "unknown_novel", "error_reason": "novel issuer message", "raw_payload": "{}"})
