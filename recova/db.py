@@ -14,6 +14,7 @@ Test isolation:
 
 import sqlite3
 import os
+from datetime import datetime, timezone
 from contextlib import contextmanager
 from dotenv import load_dotenv
 
@@ -225,9 +226,7 @@ def init_db(db_path: str | None = None) -> None:
         if "event_id" not in columns:
             legacy_column = "razor" + "pay_event_id"
             if legacy_column in columns:
-                conn.execute(
-                    f'ALTER TABLE payment_events RENAME COLUMN "{legacy_column}" TO event_id'
-                )
+                conn.execute(f'ALTER TABLE payment_events RENAME COLUMN "{legacy_column}" TO event_id')
     print(f"[db] Database initialised at {get_db_path()}")
 
 
@@ -264,25 +263,29 @@ def insert_payment_event(event_data: dict) -> int | None:
         INSERT OR IGNORE INTO payment_events
             (event_id, payment_id, subscription_id, customer_id,
              amount, currency, status, error_code, error_description,
-             error_reason, error_source, error_step, raw_payload)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             error_reason, error_source, error_step, raw_payload, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
     with get_connection() as conn:
-        cur = conn.execute(sql, (
-            event_data.get("event_id"),
-            event_data.get("payment_id"),
-            event_data.get("subscription_id"),
-            event_data.get("customer_id"),
-            event_data.get("amount"),
-            event_data.get("currency", "INR"),
-            event_data.get("status"),
-            event_data.get("error_code"),
-            event_data.get("error_description"),
-            event_data.get("error_reason"),
-            event_data.get("error_source"),
-            event_data.get("error_step"),
-            event_data.get("raw_payload"),
-        ))
+        cur = conn.execute(
+            sql,
+            (
+                event_data.get("event_id"),
+                event_data.get("payment_id"),
+                event_data.get("subscription_id"),
+                event_data.get("customer_id"),
+                event_data.get("amount"),
+                event_data.get("currency", "INR"),
+                event_data.get("status"),
+                event_data.get("error_code"),
+                event_data.get("error_description"),
+                event_data.get("error_reason"),
+                event_data.get("error_source"),
+                event_data.get("error_step"),
+                event_data.get("raw_payload"),
+                event_data.get("created_at") or datetime.now(timezone.utc).isoformat(),
+            ),
+        )
         if cur.lastrowid and cur.rowcount > 0:
             return cur.lastrowid
         return None  # duplicate — IGNORE fired
@@ -290,9 +293,7 @@ def insert_payment_event(event_data: dict) -> int | None:
 
 def get_payment_event(event_id: int) -> sqlite3.Row | None:
     with get_connection() as conn:
-        return conn.execute(
-            "SELECT * FROM payment_events WHERE id = ?", (event_id,)
-        ).fetchone()
+        return conn.execute("SELECT * FROM payment_events WHERE id = ?", (event_id,)).fetchone()
 
 
 def insert_classification(data: dict) -> int:
@@ -303,23 +304,24 @@ def insert_classification(data: dict) -> int:
         VALUES (?, ?, ?, ?, ?, ?, ?)
     """
     with get_connection() as conn:
-        cur = conn.execute(sql, (
-            data["payment_event_id"],
-            data["classification"],
-            data["confidence"],
-            data["reason"],
-            data.get("error_code"),
-            data.get("error_reason"),
-            data.get("lookup_source", "unknown"),
-        ))
+        cur = conn.execute(
+            sql,
+            (
+                data["payment_event_id"],
+                data["classification"],
+                data["confidence"],
+                data["reason"],
+                data.get("error_code"),
+                data.get("error_reason"),
+                data.get("lookup_source", "unknown"),
+            ),
+        )
         return cur.lastrowid
 
 
 def get_classification(classification_id: int) -> sqlite3.Row | None:
     with get_connection() as conn:
-        return conn.execute(
-            "SELECT * FROM classifications WHERE id = ?", (classification_id,)
-        ).fetchone()
+        return conn.execute("SELECT * FROM classifications WHERE id = ?", (classification_id,)).fetchone()
 
 
 def insert_decision(data: dict) -> int:
@@ -331,20 +333,23 @@ def insert_decision(data: dict) -> int:
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
     with get_connection() as conn:
-        cur = conn.execute(sql, (
-            data["classification_id"],
-            data["decision"],
-            data.get("retry_at"),
-            data["rule_triggered"],
-            data["rule_explanation"],
-            data.get("rule_decision", data["decision"]),
-            data.get("llm_decision"),
-            data.get("final_decision", data["decision"]),
-            data.get("decision_source", "rules"),
-            data.get("guard_violations_json", "[]"),
-            data.get("citation_total", 0),
-            data.get("citation_valid", 0),
-        ))
+        cur = conn.execute(
+            sql,
+            (
+                data["classification_id"],
+                data["decision"],
+                data.get("retry_at"),
+                data["rule_triggered"],
+                data["rule_explanation"],
+                data.get("rule_decision", data["decision"]),
+                data.get("llm_decision"),
+                data.get("final_decision", data["decision"]),
+                data.get("decision_source", "rules"),
+                data.get("guard_violations_json", "[]"),
+                data.get("citation_total", 0),
+                data.get("citation_valid", 0),
+            ),
+        )
         return cur.lastrowid
 
 
@@ -355,10 +360,18 @@ def update_decision_proposal(decision_id: int, data: dict) -> None:
             llm_decision = ?, final_decision = ?, decision_source = ?, guard_violations_json = ?,
             citation_total = ?, citation_valid = ?
             WHERE id = ?""",
-            (data["decision"], data.get("retry_at"), data.get("rule_decision"),
-             data.get("llm_decision"), data.get("final_decision"),
-             data.get("decision_source", "rules"), data.get("guard_violations_json", "[]"),
-             data.get("citation_total", 0), data.get("citation_valid", 0), decision_id),
+            (
+                data["decision"],
+                data.get("retry_at"),
+                data.get("rule_decision"),
+                data.get("llm_decision"),
+                data.get("final_decision"),
+                data.get("decision_source", "rules"),
+                data.get("guard_violations_json", "[]"),
+                data.get("citation_total", 0),
+                data.get("citation_valid", 0),
+                decision_id,
+            ),
         )
 
 
@@ -369,10 +382,19 @@ def log_llm_call(data: dict) -> int:
             (event_id, purpose, provider, model, prompt_hash, tokens_in, tokens_out,
              latency_ms, cost_usd, validated, output_json)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (data.get("event_id"), data["purpose"], data["provider"], data["model"],
-             data["prompt_hash"], data.get("tokens_in", 0), data.get("tokens_out", 0),
-             data.get("latency_ms", 0), data.get("cost_usd", 0.0), int(data["validated"]),
-             data.get("output_json")),
+            (
+                data.get("event_id"),
+                data["purpose"],
+                data["provider"],
+                data["model"],
+                data["prompt_hash"],
+                data.get("tokens_in", 0),
+                data.get("tokens_out", 0),
+                data.get("latency_ms", 0),
+                data.get("cost_usd", 0.0),
+                int(data["validated"]),
+                data.get("output_json"),
+            ),
         )
         return cur.lastrowid
 
@@ -388,9 +410,7 @@ def insert_agent_trace(data: dict) -> int:
 
 def get_decision(decision_id: int) -> sqlite3.Row | None:
     with get_connection() as conn:
-        return conn.execute(
-            "SELECT * FROM decisions WHERE id = ?", (decision_id,)
-        ).fetchone()
+        return conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
 
 
 def insert_action_log(data: dict) -> int:
@@ -400,13 +420,16 @@ def insert_action_log(data: dict) -> int:
         VALUES (?, ?, ?, ?, ?)
     """
     with get_connection() as conn:
-        cur = conn.execute(sql, (
-            data["decision_id"],
-            data["action_type"],
-            data.get("payload"),
-            data["outcome"],
-            data.get("outcome_detail"),
-        ))
+        cur = conn.execute(
+            sql,
+            (
+                data["decision_id"],
+                data["action_type"],
+                data.get("payload"),
+                data["outcome"],
+                data.get("outcome_detail"),
+            ),
+        )
         return cur.lastrowid
 
 
@@ -453,9 +476,7 @@ def get_full_pipeline_view(limit: int = 100) -> list[sqlite3.Row]:
 def get_summary_metrics() -> dict:
     """Compute recovery metrics across all processed events."""
     with get_connection() as conn:
-        total_events = conn.execute(
-            "SELECT COUNT(*) FROM payment_events WHERE status = 'failed'"
-        ).fetchone()[0]
+        total_events = conn.execute("SELECT COUNT(*) FROM payment_events WHERE status = 'failed'").fetchone()[0]
 
         revenue_at_risk = conn.execute(
             "SELECT COALESCE(SUM(amount), 0) FROM payment_events WHERE status = 'failed'"
@@ -525,41 +546,53 @@ def record_recovery(
     with get_connection() as conn:
         row = None
         if event_id:
-            row = conn.execute("""
+            row = conn.execute(
+                """
                 SELECT al.id FROM actions_log al
                 JOIN decisions d ON al.decision_id = d.id
                 JOIN classifications c ON d.classification_id = c.id
                 WHERE c.payment_event_id = ?
                 ORDER BY al.id DESC LIMIT 1
-            """, (event_id,)).fetchone()
+            """,
+                (event_id,),
+            ).fetchone()
 
         if not row and payment_id:
-            row = conn.execute("""
+            row = conn.execute(
+                """
                 SELECT al.id FROM actions_log al
                 JOIN decisions d ON al.decision_id = d.id
                 JOIN classifications c ON d.classification_id = c.id
                 JOIN payment_events pe ON c.payment_event_id = pe.id
                 WHERE pe.payment_id = ? AND al.outcome != 'success'
                 ORDER BY al.id DESC LIMIT 1
-            """, (payment_id,)).fetchone()
+            """,
+                (payment_id,),
+            ).fetchone()
 
         if not row and subscription_id:
-            row = conn.execute("""
+            row = conn.execute(
+                """
                 SELECT al.id FROM actions_log al
                 JOIN decisions d ON al.decision_id = d.id
                 JOIN classifications c ON d.classification_id = c.id
                 JOIN payment_events pe ON c.payment_event_id = pe.id
                 WHERE pe.subscription_id = ? AND al.outcome != 'success'
                 ORDER BY al.id DESC LIMIT 1
-            """, (subscription_id,)).fetchone()
+            """,
+                (subscription_id,),
+            ).fetchone()
 
         if row:
             action_id = row["id"]
-            conn.execute("""
+            conn.execute(
+                """
                 UPDATE actions_log
                 SET outcome = 'success', outcome_detail = ?
                 WHERE id = ?
-            """, (detail, action_id))
+            """,
+                (detail, action_id),
+            )
             return action_id
         return None
 
@@ -569,19 +602,23 @@ def get_rules_summary() -> list[dict]:
     Returns a list of all decision rules, their descriptions, and current trigger counts.
     """
     with get_connection() as conn:
-        counts = dict(conn.execute("""
+        counts = dict(
+            conn.execute("""
             SELECT rule_triggered, COUNT(*) as cnt
             FROM decisions
             GROUP BY rule_triggered
-        """).fetchall())
+        """).fetchall()
+        )
 
     from recova.decision_engine import RULES
+
     result = []
     for rule_name, explanation in RULES.items():
-        result.append({
-            "rule": rule_name,
-            "explanation": explanation,
-            "trigger_count": counts.get(rule_name, 0),
-        })
+        result.append(
+            {
+                "rule": rule_name,
+                "explanation": explanation,
+                "trigger_count": counts.get(rule_name, 0),
+            }
+        )
     return result
-

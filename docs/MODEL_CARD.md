@@ -8,7 +8,7 @@ Estimate the probability that a payment retry recovers, using only observed outc
 
 `scripts/generate_history.py` creates historical retry attempts using `SimulatedGateway`. The persisted target is the observed binary outcome (`recovered`); simulator probability values and `sim_ground_truth` are never written to the training file or used as features.
 
-The history date range is **2020-01-01 through 2023-12-31**. Historical generator seeds are reserved to **50,000–59,999**. The future evaluation harness must use seeds **0–49,999** and cases dated **2024-01-01 through 2026-12-31**, keeping both seed and date ranges disjoint.
+The history date range is **2020-01-01 through 2023-12-31**. Historical generator seeds are reserved to **50,000–59,999**. The Phase 5 evaluation harness uses seeds **90,000–99,999** and cases dated **2026-12-09 through 2026-12-23**, keeping both seed and date ranges disjoint.
 
 ## Features
 

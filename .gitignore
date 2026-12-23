@@ -54,3 +54,8 @@ data/index/
 data/recovery_history_*.csv
 models/*.joblib
 models/*.png
+
+# Evaluation scratch policy index
+data/eval-index/
+
+eval/results/

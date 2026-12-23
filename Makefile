@@ -1,5 +1,5 @@
 PYTHON ?= python
-.PHONY: setup gen-data train eval batch api dashboard test clean index llm-smoke
+.PHONY: setup gen-data train eval eval-estimate eval-mock eval-real batch api dashboard test clean index llm-smoke
 setup:
 	$(PYTHON) -m pip install -r requirements.txt
 gen-data:
@@ -7,8 +7,13 @@ gen-data:
 train:
 	$(PYTHON) scripts/generate_history.py --n 20000 --seed 50000
 	$(PYTHON) scripts/train_recovery_model.py --data data/recovery_history_seed_50000_n_20000.csv --seed 50000
-eval:
-	$(PYTHON) eval/run_eval.py --n 2000
+eval: eval-mock
+eval-estimate:
+	$(PYTHON) -m eval.run_eval --estimate --n $(or $(N),2000)
+eval-mock:
+	LLM_PROVIDER=mock $(PYTHON) -m eval.run_eval --n $(or $(N),2000) $(if $(MAX_CASES),--max-cases $(MAX_CASES),) $(if $(MAX_COST_USD),--max-cost-usd $(MAX_COST_USD),) --robustness
+eval-real:
+	$(PYTHON) -m eval.run_eval --real --n $(or $(N),250) $(if $(MAX_CASES),--max-cases $(MAX_CASES),) --max-cost-usd $(or $(MAX_COST_USD),10)
 batch:
 	$(PYTHON) scripts/batch_runner.py
 api:

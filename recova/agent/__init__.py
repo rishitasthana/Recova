@@ -78,6 +78,8 @@ class InterventionAdvisor:
         def check_policy_bounds(args: EmptyInput):
             return {"rules_engine_verdict": rules_verdict, "allowed_actions": [rules_verdict]}
         def get_recovery_probability(args: EmptyInput):
+            if __import__("os").getenv("EVAL_DISABLE_PROBABILITY_TOOL") == "1":
+                return {"available": False, "reason": "disabled for evaluation ablation"}
             try:
                 from recova.recovery_model import event_features, predict_recovery
                 retry_count = db.get_retry_count(event.get("subscription_id") or "")
@@ -87,6 +89,8 @@ class InterventionAdvisor:
             except Exception as exc:
                 return {"available": False, "reason": f"recovery probability unavailable: {exc}"}
         def search_policy(args: PolicySearchInput):
+            if __import__("os").getenv("EVAL_DISABLE_POLICY_SEARCH") == "1":
+                return {"available": False, "reason": "disabled for evaluation ablation"}
             try:
                 from recova.rag import search_policy as policy_search
                 return {"available": True, "results": policy_search(args.query, args.k)}
