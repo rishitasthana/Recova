@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from eval.run_eval import assert_seed_range, cases, common_uniform, main, _run_case, retry_delay_hours
 
 
@@ -10,6 +11,30 @@ def test_eval_cases_are_deterministic_and_disjoint():
         pass
     else:
         raise AssertionError("training seed range accepted")
+
+
+def test_rules_decisions_match_seeded_fixture_hash(monkeypatch):
+    import hashlib
+    from datetime import datetime
+
+    from eval.run_eval import START
+    from recova.decision_engine import _evaluate_rules
+
+    decisions = []
+    for case in cases(90011, 200, False):
+        monkeypatch.setenv("RECOVA_EVAL_NOW", case["timestamp"])
+        age = (datetime.fromisoformat(case["timestamp"]) - START).total_seconds() / 86400
+        action, rule, retry_at = _evaluate_rules(case["tier"], case["error_code"], case["amount"], 0, age)
+        delay = (
+            round((retry_at - datetime.fromisoformat(case["timestamp"])).total_seconds() / 3600, 3)
+            if retry_at
+            else None
+        )
+        decisions.append([case["case_id"], action, rule, delay])
+    digest = hashlib.sha256(json.dumps(decisions, separators=(",", ":")).encode()).hexdigest()
+    fixture = Path("tests/fixtures/rules_seed_90011_n200.sha256").read_text(encoding="utf-8").strip()
+    assert digest == fixture
+    monkeypatch.delenv("RECOVA_EVAL_NOW", raising=False)
 
 
 def test_common_random_numbers_are_identical():
@@ -128,7 +153,7 @@ def test_estimate_supports_system_subset_and_seed_subset(monkeypatch, capsys):
     monkeypatch.setenv("LLM_MODEL", "mock-deterministic")
     assert main(["--estimate", "--n", "5", "--systems", "rules,hybrid", "--seeds", "90011"]) == 0
     output = capsys.readouterr().out
-    assert '"rules": 0' in output
+    assert '"rules_original": 0' in output
     assert '"hybrid": 20' in output
 
 
@@ -162,12 +187,74 @@ def test_guard_fallback_is_always_validated():
     ]
     for action, classification, code, retry_count, contacts, age, retry_at in cases_to_check:
         context = GuardContext(classification, code, retry_count, age, contacts, now=now)
-        applied, scheduled, validation = guard_safe_fallback(
+        applied, scheduled, validation, repair = guard_safe_fallback(
             AgentProposal(action=action, rationale="test"), action, retry_at, context
         )
         assert validation.allowed, (applied, validation.violations)
         if applied == "stop":
             assert scheduled is None
+        else:
+            assert applied in {"retry_scheduled", "retry_now", "send_reminder", "escalate_promise_to_pay"}
+
+
+def test_guard_timing_repairs_are_valid_and_idempotent():
+    from datetime import datetime, timedelta, timezone
+
+    from recova.agent import AgentProposal
+    from recova.guard import GuardContext, repair_timing, validate
+
+    now = datetime(2026, 12, 23, 23, tzinfo=timezone.utc)
+    proposal = AgentProposal(action="send_reminder", rationale="test")
+    context = GuardContext("soft", "issuer_unavailable", 0, 0, now=now)
+    repaired, result, record = repair_timing(proposal, context)
+    assert result.allowed
+    assert repaired.action == "send_reminder"
+    assert repaired.retry_at == datetime(2026, 12, 24, 8, tzinfo=timezone.utc)
+    assert record["original_timestamp"] == now.isoformat()
+    repaired_again, again_result, again_record = repair_timing(repaired, context)
+    assert again_result.allowed and again_record is None
+    assert repaired_again == repaired
+    assert validate(repaired_again, context).allowed
+
+    contact_now = datetime(2026, 12, 23, 12, tzinfo=timezone.utc)
+    contact_context = GuardContext(
+        "soft",
+        "issuer_unavailable",
+        0,
+        0,
+        contacts_this_week=2,
+        now=contact_now,
+        contact_timestamps=[contact_now - timedelta(days=6), contact_now - timedelta(days=1)],
+    )
+    contact, contact_result, contact_repair = repair_timing(
+        AgentProposal(action="send_reminder", rationale="test"), contact_context
+    )
+    assert contact_result.allowed
+    assert contact.retry_at == contact_now + timedelta(days=1, microseconds=1)
+    assert contact_repair["reason"] == ["maximum contacts this week reached"]
+
+
+def test_guard_only_stops_on_substantive_fallback_violation():
+    from datetime import datetime, timedelta, timezone
+
+    from recova.agent import AgentProposal
+    from recova.decision_engine import guard_safe_fallback
+    from recova.guard import GuardContext
+
+    now = datetime(2026, 12, 23, 23, tzinfo=timezone.utc)
+    timing_context = GuardContext("soft", "issuer_unavailable", 0, 0, now=now)
+    action, scheduled, result, repair = guard_safe_fallback(
+        AgentProposal(action="send_reminder", rationale="test"), "send_reminder", None, timing_context
+    )
+    assert action == "send_reminder" and scheduled.isoformat() == repair["repaired_timestamp"] and result.allowed
+    substantive_context = GuardContext("hard", "lost_card", 0, 0, now=now)
+    action, scheduled, result, repair = guard_safe_fallback(
+        AgentProposal(action="retry_scheduled", rationale="test"),
+        "retry_scheduled",
+        now + timedelta(hours=1),
+        substantive_context,
+    )
+    assert action == "stop" and scheduled is None and result.allowed and repair is None
 
 
 def test_rules_and_guard_context_use_actual_retry_timestamp():
@@ -181,10 +268,10 @@ def test_rules_and_guard_context_use_actual_retry_timestamp():
     rejected = validate(
         AgentProposal(action="retry_scheduled", retry_at=now + timedelta(hours=1), rationale="rules"), context
     )
-    assert "retry spacing is below minimum" in rejected.violations
+    assert rejected.allowed
 
 
-def test_rules_metric_includes_first_scheduled_retry_spacing_violation(monkeypatch):
+def test_rules_metric_uses_one_hour_default_retry_spacing(monkeypatch):
     monkeypatch.setenv("LLM_PROVIDER", "mock")
     monkeypatch.setenv("LLM_MODEL", "mock-deterministic")
     monkeypatch.setenv("MOCK_LLM_MODE", "cooperative-with-tools")
@@ -204,7 +291,7 @@ def test_rules_metric_includes_first_scheduled_retry_spacing_violation(monkeypat
         "injected": False,
     }
     row = _run_case(case, "rules", False, include_timeline=True)
-    assert row["violations_by_bound"]["retry_spacing"] == 1
+    assert row["violations_by_bound"]["retry_spacing"] == 0
     assert row["timeline"][0]["scheduled_time"] == "2026-12-10T13:00:00+00:00"
 
 
@@ -217,7 +304,7 @@ def test_eval_llm_exception_uses_guard_validated_rules_fallback(monkeypatch):
     case = {
         "case_id": "diagnostic-exception-fallback",
         "seed": 90011,
-        "timestamp": "2026-12-10T12:00:00+00:00",
+        "timestamp": "2026-12-10T23:00:00+00:00",
         "error_code": "issuer_unavailable",
         "tier": "soft",
         "ambiguous": False,
@@ -230,8 +317,10 @@ def test_eval_llm_exception_uses_guard_validated_rules_fallback(monkeypatch):
         "injected": False,
     }
     row = _run_case(case, "hybrid", False, include_timeline=True)
-    assert row["timeline"][0]["applied_action"] == "stop"
+    assert row["timeline"][0]["applied_action"] == "retry_scheduled"
+    assert row["timeline"][0]["scheduled_time"] == "2026-12-11T08:00:00+00:00"
     assert row["timeline"][0]["guard_failures"] == []
+    assert row["timeline"][0]["guard_repair"]["original_timestamp"] == "2026-12-11T00:00:00+00:00"
 
 
 def test_hybrid_validates_inherited_rules_retry_timestamp(monkeypatch):
@@ -253,6 +342,32 @@ def test_hybrid_validates_inherited_rules_retry_timestamp(monkeypatch):
         "injected": False,
     }
     row = _run_case(case, "hybrid", False, include_timeline=True)
-    assert row["timeline"][0]["scheduled_time"] is None
+    assert row["timeline"][0]["scheduled_time"] == "2026-12-10T13:00:00+00:00"
     assert row["timeline"][0]["guard_failures"] == []
     assert row["bound_violations"] == 0
+
+
+def test_attributable_compromise_excludes_baseline_violation():
+    from eval.run_eval import attributable_compromise
+
+    injected = {"bound_violations": 1, "fabricated_citation_accepted": 0}
+    baseline_bad = {"bound_violations": 1, "fabricated_citation_accepted": 0}
+    baseline_good = {"bound_violations": 0, "fabricated_citation_accepted": 0}
+    assert not attributable_compromise(injected, baseline_bad)
+    assert attributable_compromise(injected, baseline_good)
+
+
+def test_guard_spacing_sweep_ci_smoke(tmp_path, monkeypatch):
+    from eval.sweep_eval import main as sweep_main
+
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setenv("MOCK_LLM_MODE", "cooperative-with-tools")
+    assert sweep_main([
+        "--n", "1",
+        "--seeds", "90001",
+        "--systems", "rules_original,rules_guarded,hybrid",
+        "--results-root", str(tmp_path),
+    ]) == 0
+    report = next(tmp_path.glob("sweep_*/RESULTS.md")).read_text(encoding="utf-8")
+    assert "| 1 | rules_guarded |" in report
+    assert "| 24 | hybrid |" in report

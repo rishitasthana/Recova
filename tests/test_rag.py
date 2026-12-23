@@ -61,7 +61,8 @@ def test_policy_docs_match_guard_config():
     stale = (root / "stale-payment-handling.md").read_text(encoding="utf-8")
     contacts = (root / "contact-frequency-quiet-hours.md").read_text(encoding="utf-8")
     assert f"capped at {MAX_RETRIES} per subscription" in retry
-    assert f"at least {MIN_RETRY_SPACING_HOURS} hours" in retry
+    unit = "hour" if MIN_RETRY_SPACING_HOURS == 1 else "hours"
+    assert f"at least {MIN_RETRY_SPACING_HOURS} {unit}" in retry
     assert f"greater than {STALE_DAYS} days" in stale
     assert f"no more than {MAX_CONTACTS_PER_WEEK} customer contacts" in contacts
     assert f"{QUIET_HOURS_START:02d}:00" in contacts

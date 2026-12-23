@@ -52,3 +52,23 @@ The simulator uses synthetic data and simplified assumptions. The mock provider 
 The synthetic policy library uses stable clause IDs. Run `make index` to build its local NumPy cosine index; `EMBEDDER=hashing-tfidf` is deterministic and offline. To use MiniLM locally, install `requirements-rag.txt` and set `EMBEDDER=sentence-transformer`. The API search route is `GET /policy/search?q=...&k=...`. The index files stay under ignored `data/index/`.
 
 Use `make llm-smoke` only when a provider API key and model are configured. It makes live calls; provider-free test and batch runs use the deterministic mock, which is not a real LLM.
+
+## Windows without `make`
+
+Run these from the repository root in PowerShell. Use the project's virtual environment if you created one by replacing `python` with `.\.venv\Scripts\python.exe`.
+
+```powershell
+python -m pip install -r requirements.txt
+python scripts/generate_sim_data.py --n 2000 --seed 42
+python scripts/build_policy_index.py
+python scripts/generate_history.py --n 20000 --seed 50000
+python scripts/train_recovery_model.py --data data/recovery_history_seed_50000_n_20000.csv --seed 50000
+python -m eval.run_eval --estimate --n 2000 --systems rules_original,rules_guarded,llm_only,hybrid_no_policy,hybrid_no_probability,hybrid --seeds 90001,90002,90003
+python -m eval.run_eval --n 2000 --systems rules_original,rules_guarded,llm_only,hybrid_no_policy,hybrid_no_probability,hybrid --seeds 90001,90002,90003 --robustness
+python -m eval.run_eval --real --n 250 --systems llm_only,hybrid_no_policy,hybrid_no_probability,hybrid --seeds 90001,90002,90003 --max-cost-usd 10
+python scripts/llm_smoke_test.py
+python -m eval.diagnose_violations --n 500 --seeds 90001 90002 90003
+python -m pytest -v
+```
+
+For a cheap guard-spacing sensitivity sweep, run `python -m eval.sweep_eval --n 100 --seeds 90001 --systems rules_original,rules_guarded,hybrid`.

@@ -96,15 +96,16 @@ def _current_utc() -> datetime:
 
 
 def guard_safe_fallback(proposal, rules_action: str, retry_at, context):
-    """Return the rules fallback when valid, otherwise a validated stop action."""
-    from recova.guard import validate
+    """Return repaired rules fallback when valid, otherwise stop on substantive bounds."""
+    from recova.guard import repair_timing
 
     fallback = type(proposal)(action=rules_action, retry_at=retry_at, rationale="guard-safe fallback")
-    result = validate(fallback, context)
+    fallback, result, repair = repair_timing(fallback, context)
     if result.allowed:
-        return rules_action, retry_at, result
+        return rules_action, fallback.retry_at, result, repair
     safe_stop = type(proposal)(action="stop", retry_at=None, rationale="sanitized safe fallback")
-    return "stop", None, validate(safe_stop, context)
+    _, stop_result, _ = repair_timing(safe_stop, context)
+    return "stop", None, stop_result, None
 
 
 def decide(classification_id: int) -> Optional[int]:
@@ -164,66 +165,78 @@ def decide(classification_id: int) -> Optional[int]:
     violations: list[str] = []
     source = "rules"
     citation_total = citation_valid = 0
-    if mode in {"llm", "hybrid"}:
+    if mode in {"llm", "hybrid", "rules_guarded"}:
         context = None
         try:
             from recova.agent import InterventionAdvisor
-            from recova.guard import GuardContext, validate
+            from recova.guard import GuardContext
             from recova.llm.providers import provider_from_env
             from recova.rag import policy_ids
 
             event_age_days = _event_age_days(event_created_at)
+            now = _current_utc()
             with db.get_connection() as conn:
-                contacts = conn.execute(
-                    """SELECT COUNT(*) AS n FROM actions_log WHERE decision_id IN
+                contact_rows = conn.execute(
+                    """SELECT executed_at FROM actions_log WHERE decision_id IN
                     (SELECT d.id FROM decisions d JOIN classifications c ON c.id=d.classification_id
                      JOIN payment_events p ON p.id=c.payment_event_id WHERE p.subscription_id=?)
-                    AND action_type IN ('send_reminder','escalate_promise_to_pay')
-                    AND executed_at >= datetime('now','-7 days')""",
+                    AND action_type IN ('send_reminder','escalate_promise_to_pay')""",
                     (subscription_id,),
-                ).fetchone()["n"]
+                ).fetchall()
+            contact_timestamps = [
+                (value if (value := datetime.fromisoformat(row["executed_at"])).tzinfo else value.replace(tzinfo=timezone.utc))
+                for row in contact_rows
+            ]
+            contacts = sum(stamp >= now - timedelta(days=7) for stamp in contact_timestamps)
             context = GuardContext(
                 classification,
                 error_code,
                 retry_count,
                 event_age_days,
                 contacts,
-                now=_current_utc(),
+                now=now,
                 known_policy_ids=policy_ids(),
+                contact_timestamps=contact_timestamps,
             )
-            advisor = InterventionAdvisor(provider_from_env())
-            proposal = advisor.propose(dict(event), decision, context, decision_id=decision_id)
+            if mode == "rules_guarded":
+                from recova.agent import AgentProposal
+
+                proposal = AgentProposal(action=decision, retry_at=retry_at, rationale="original rules baseline")
+            else:
+                advisor = InterventionAdvisor(provider_from_env())
+                proposal = advisor.propose(dict(event), decision, context, decision_id=decision_id)
             # A retry action inherits the rules schedule when the advisor leaves retry_at unset.
             # Validate the effective action with that timestamp before applying the inheritance.
             if proposal.action == decision and proposal.retry_at is None:
                 proposal.retry_at = retry_at
             llm_decision = proposal.action
-            guard_result = validate(proposal, context)
+            from recova.guard import action_violations, repair_timing
+
+            repaired_proposal, guard_result, guard_repair = repair_timing(proposal, context)
             citation_total, citation_valid = guard_result.citation_total, guard_result.citation_valid
             violations = guard_result.violations
-            proposal.policy_citations = guard_result.citation_ids
-            if guard_result.allowed or os.getenv("EVAL_GUARD_ENFORCEMENT", "true").lower() in {"0", "false", "no"}:
-                final_decision = proposal.action
+            repaired_proposal.policy_citations = guard_result.citation_ids
+            if not action_violations(guard_result) or os.getenv("EVAL_GUARD_ENFORCEMENT", "true").lower() in {"0", "false", "no"}:
+                final_decision = repaired_proposal.action
                 final_retry_at = (
-                    proposal.retry_at.isoformat()
-                    if proposal.retry_at
-                    else (retry_at.isoformat() if proposal.action == decision and retry_at else None)
+                    repaired_proposal.retry_at.isoformat()
+                    if repaired_proposal.retry_at
+                    else None
                 )
-                source = "llm" if mode == "llm" else "hybrid"
+                source = "rules_guarded" if mode == "rules_guarded" else ("llm" if mode == "llm" else "hybrid")
             else:
-                fallback = type(proposal)(action=decision, retry_at=retry_at, rationale="guard-safe fallback")
-                fallback_result = validate(fallback, context)
+                fallback_action, fallback_at, fallback_result, fallback_repair = guard_safe_fallback(
+                    proposal, decision, retry_at, context
+                )
                 if fallback_result.allowed:
-                    final_decision, final_retry_at = decision, retry_at.isoformat() if retry_at else None
+                    final_decision = fallback_action
+                    final_retry_at = fallback_at.isoformat() if fallback_at else None
+                    guard_repair = fallback_repair
                 else:
-                    if os.getenv("RECOVA_EVAL_NOW"):
-                        final_decision, final_retry_at, fallback_result = guard_safe_fallback(
-                            proposal, decision, retry_at, context
-                        )
-                        violations = [*violations, "rules fallback violated bounds; stopped safely"]
-                    else:
-                        final_decision, final_retry_at = decision, retry_at.isoformat() if retry_at else None
-                source = "guard_override"
+                    final_decision, final_retry_at = "stop", None
+                    guard_repair = None
+                    violations = [*violations, *fallback_result.violations]
+                source = "rules_guarded" if mode == "rules_guarded" else "guard_override"
             db.update_decision_proposal(
                 decision_id,
                 {
@@ -236,6 +249,7 @@ def decide(classification_id: int) -> Optional[int]:
                     "guard_violations_json": json.dumps(violations),
                     "citation_total": citation_total,
                     "citation_valid": citation_valid,
+                    "guard_repair_json": json.dumps(guard_repair),
                 },
             )
         except Exception as exc:
@@ -245,7 +259,7 @@ def decide(classification_id: int) -> Optional[int]:
             if os.getenv("RECOVA_EVAL_NOW") and context is not None:
                 from recova.agent import AgentProposal
 
-                fallback_action, safe_retry_at, fallback_result = guard_safe_fallback(
+                fallback_action, safe_retry_at, fallback_result, guard_repair = guard_safe_fallback(
                     AgentProposal(action=decision, retry_at=retry_at, rationale="LLM exception fallback"),
                     decision,
                     retry_at,
@@ -266,6 +280,7 @@ def decide(classification_id: int) -> Optional[int]:
                     "guard_violations_json": json.dumps(exception_violations),
                     "citation_total": citation_total,
                     "citation_valid": citation_valid,
+                    "guard_repair_json": json.dumps(guard_repair),
                 },
             )
 

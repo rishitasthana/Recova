@@ -176,7 +176,7 @@ CREATE TABLE IF NOT EXISTS decisions (
                             'retry_now', 'retry_scheduled',
                             'send_reminder', 'escalate_promise_to_pay', 'stop'
                         )),
-    retry_at            TIMESTAMP,               -- set when decision = retry_scheduled
+    retry_at            TIMESTAMP,               -- scheduled execution time when present
     rule_triggered      TEXT    NOT NULL,
     rule_explanation    TEXT    NOT NULL,
     created_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -236,6 +236,7 @@ def init_db(db_path: str | None = None) -> None:
             "guard_violations_json": "TEXT NOT NULL DEFAULT '[]'",
             "citation_total": "INTEGER NOT NULL DEFAULT 0",
             "citation_valid": "INTEGER NOT NULL DEFAULT 0",
+            "guard_repair_json": "TEXT NOT NULL DEFAULT 'null'",
         }
         for column, definition in additions.items():
             if column not in decision_columns:
@@ -349,8 +350,8 @@ def insert_decision(data: dict) -> int:
         INSERT INTO decisions
             (classification_id, decision, retry_at, rule_triggered, rule_explanation,
              rule_decision, llm_decision, final_decision, decision_source, guard_violations_json,
-             citation_total, citation_valid)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             citation_total, citation_valid, guard_repair_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
     with get_connection() as conn:
         cur = conn.execute(
@@ -368,6 +369,7 @@ def insert_decision(data: dict) -> int:
                 data.get("guard_violations_json", "[]"),
                 data.get("citation_total", 0),
                 data.get("citation_valid", 0),
+                data.get("guard_repair_json", "null"),
             ),
         )
         return cur.lastrowid
@@ -378,7 +380,7 @@ def update_decision_proposal(decision_id: int, data: dict) -> None:
         conn.execute(
             """UPDATE decisions SET decision = ?, retry_at = ?, rule_decision = ?,
             llm_decision = ?, final_decision = ?, decision_source = ?, guard_violations_json = ?,
-            citation_total = ?, citation_valid = ?
+            citation_total = ?, citation_valid = ?, guard_repair_json = ?
             WHERE id = ?""",
             (
                 data["decision"],
@@ -390,6 +392,7 @@ def update_decision_proposal(decision_id: int, data: dict) -> None:
                 data.get("guard_violations_json", "[]"),
                 data.get("citation_total", 0),
                 data.get("citation_valid", 0),
+                data.get("guard_repair_json", "null"),
                 decision_id,
             ),
         )
@@ -436,8 +439,8 @@ def get_decision(decision_id: int) -> sqlite3.Row | None:
 def insert_action_log(data: dict) -> int:
     sql = """
         INSERT INTO actions_log
-            (decision_id, action_type, payload, outcome, outcome_detail)
-        VALUES (?, ?, ?, ?, ?)
+            (decision_id, action_type, payload, outcome, outcome_detail, executed_at)
+        VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
     """
     with get_connection() as conn:
         cur = conn.execute(
@@ -448,6 +451,7 @@ def insert_action_log(data: dict) -> int:
                 data.get("payload"),
                 data["outcome"],
                 data.get("outcome_detail"),
+                data.get("executed_at"),
             ),
         )
         return cur.lastrowid

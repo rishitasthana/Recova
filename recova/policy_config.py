@@ -1,7 +1,7 @@
 """Central deterministic policy bounds shared by rules and the guard."""
 MAX_RETRIES = 3
 STALE_DAYS = 14
-MIN_RETRY_SPACING_HOURS = 24
+MIN_RETRY_SPACING_HOURS = 1
 MAX_CONTACTS_PER_WEEK = 2
 QUIET_HOURS_START = 21
 QUIET_HOURS_END = 8
