@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    env:
+      EMBEDDER: hashing-tfidf
+      LLM_PROVIDER: mock
+      MOCK_LLM_MODE: cooperative-with-tools
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - run: ruff check .
+      - run: pytest -v
+      - run: python -m eval.run_eval --n 100 --systems rules_original,rules_guarded,hybrid --seeds 90001 --max-cases 100

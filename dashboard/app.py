@@ -39,6 +39,7 @@ from recova.decision_engine import (
     RETRY_BACKOFF_HOURS,
 )
 from recova.pipeline import process_failed_payment
+from recova.rag import search_policy
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Page config
@@ -287,12 +288,15 @@ st.markdown("""
 # ─────────────────────────────────────────────────────────────────────────────
 # Tabs
 # ─────────────────────────────────────────────────────────────────────────────
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
     "Overview & Live Feed",
     "Interactive Sandbox",
     "Dunning & Notification Center",
     "Rules Explorer & Policy Matrix",
     "Export & Compliance Center",
+    "Agent Trace",
+    "Evaluation",
+    "Policy Library",
 ])
 
 df = load_pipeline_data()
@@ -673,7 +677,7 @@ with tab3:
             <div style="background:#0d1117;border-radius:12px;padding:1rem;color:#e6edf3;font-size:0.9rem;line-height:1.5;">
                 <b>Acme Cloud Alert</b>: Your monthly subscription payment of <b>₹999</b> could not be completed.<br/><br/>
                 Tap here to verify your payment method and avoid suspension:<br/>
-                <span style="color:#58a6ff;">https://pay.rzp.io/rcv/sub_999_recova</span><br/><br/>
+                <span style="color:#58a6ff;">https://pay.example.test/rcv/sub_999_recova</span><br/><br/>
                 <small style="color:#8b949e">Reply STOP to unsubscribe.</small>
             </div>
         </div>
@@ -827,6 +831,57 @@ with tab5:
         st.json(df.iloc[selected_event_idx].to_dict())
     else:
         st.info("No audit logs recorded yet.")
+
+with tab6:
+    st.subheader("Agent Trace")
+    with db.get_connection() as conn:
+        decisions = conn.execute("SELECT id, decision, decision_source FROM decisions ORDER BY id DESC LIMIT 200").fetchall()
+    if decisions:
+        selected = st.selectbox("Decision", decisions, format_func=lambda r: f"#{r['id']} · {r['decision']} · {r['decision_source']}")
+        with db.get_connection() as conn:
+            row = conn.execute("SELECT * FROM decisions WHERE id=?", (selected["id"],)).fetchone()
+            steps = conn.execute("SELECT step,tool,args_json,result_json FROM agent_trace WHERE decision_id=? ORDER BY step", (selected["id"],)).fetchall()
+        st.write({"rule_decision": row["rule_decision"], "llm_decision": row["llm_decision"], "final_decision": row["final_decision"], "decision_source": row["decision_source"]})
+        st.dataframe(pd.DataFrame([{"step": x["step"], "tool": x["tool"], "args": x["args_json"], "result": x["result_json"]} for x in steps]), use_container_width=True)
+        st.write({"guard_violations": json.loads(row["guard_violations_json"] or "[]"), "repairs": json.loads(row["guard_repair_json"] or "null"), "overridden": row["decision_source"] == "guard_override", "citations_valid": row["citation_valid"], "citations_total": row["citation_total"]})
+    else:
+        st.info("No decisions are recorded yet.")
+
+with tab7:
+    st.subheader("Evaluation")
+    result_files = sorted(Path("eval/results").glob("**/results.json"), key=lambda p: p.stat().st_mtime, reverse=True) if Path("eval/results").exists() else []
+    if not result_files:
+        st.info("No evaluation results found. Run the offline mock evaluation to create eval/results/<timestamp>/results.json.")
+    else:
+        result_path = st.selectbox("Result file", result_files, format_func=str)
+        result_data = json.loads(result_path.read_text(encoding="utf-8"))
+        if result_data.get("metadata", {}).get("provider") == "mock":
+            st.error("PLUMBING CHECK ONLY - mock provider, not LLM performance.")
+        st.json(result_data.get("metadata", {}))
+        if result_data.get("metrics"):
+            system_rows = [{"system": name, **values} for name, values in result_data["metrics"].items()]
+            normalized = pd.json_normalize(system_rows)
+            st.dataframe(normalized, use_container_width=True)
+            numeric = normalized.select_dtypes(include="number")
+            if not numeric.empty:
+                st.bar_chart(numeric)
+        sweep_rows = result_data.get("sensitivity", [])
+        if sweep_rows:
+            st.markdown("#### Guard spacing sensitivity")
+            st.dataframe(pd.DataFrame(sweep_rows), use_container_width=True)
+
+with tab8:
+    st.subheader("Policy Library")
+    query = st.text_input("Search policy clauses")
+    top_k = st.slider("Results", min_value=1, max_value=20, value=5)
+    if query:
+        try:
+            policy_rows = search_policy(query, top_k)
+            for policy in policy_rows:
+                st.markdown(f"**{policy['id']}** · {policy['source_doc']} · score {policy['score']:.3f}")
+                st.write(policy["text"])
+        except FileNotFoundError:
+            st.info("Policy index is not built. Run python scripts/build_policy_index.py first.")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Footer

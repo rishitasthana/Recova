@@ -37,6 +37,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+def _json_or_value(value):
+    if value is None:
+        return None
+    try:
+        return json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return value
+
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 
 
@@ -303,6 +312,57 @@ async def policy_search(q: str = Query(min_length=1), k: int = Query(default=5, 
         return search_policy(q, k)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=503, detail="Policy index is not built; run make index") from exc
+
+
+@app.get("/decisions/{decision_id}/trace", tags=["data"])
+async def decision_trace(decision_id: int):
+    """Return the persisted decision, agent, LLM, guard, and citation audit."""
+    with db.get_connection() as conn:
+        decision = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
+        if decision is None:
+            raise HTTPException(status_code=404, detail="Decision not found")
+        row = dict(decision)
+        classification = conn.execute(
+            "SELECT payment_event_id FROM classifications WHERE id = ?", (row["classification_id"],)
+        ).fetchone()
+        event_id = classification["payment_event_id"] if classification else None
+        trace = conn.execute(
+            "SELECT step, tool, args_json, result_json, created_at FROM agent_trace WHERE decision_id = ? ORDER BY step",
+            (decision_id,),
+        ).fetchall()
+        calls = conn.execute(
+            "SELECT purpose, provider, model, tokens_in, tokens_out, latency_ms, cost_usd FROM llm_calls WHERE event_id = ? ORDER BY id",
+            (event_id,),
+        ).fetchall() if event_id is not None else []
+    return {
+        "decision_id": decision_id,
+        "rule_decision": _json_or_value(row["rule_decision"]),
+        "llm_decision": _json_or_value(row["llm_decision"]),
+        "final_decision": _json_or_value(row["final_decision"]) or row["decision"],
+        "decision_source": row["decision_source"],
+        "agent_trace": [{"step": r["step"], "tool": r["tool"], "args": _json_or_value(r["args_json"]),
+                         "result": _json_or_value(r["result_json"]), "created_at": r["created_at"]} for r in trace],
+        "llm_calls": [dict(r) for r in calls],
+        "guard": {"violations": json.loads(row["guard_violations_json"] or "[]"),
+                  "repairs": json.loads(row["guard_repair_json"] or "null"),
+                  "overridden": row["decision_source"] == "guard_override"},
+        "citations": {"total": row["citation_total"], "valid": row["citation_valid"]},
+    }
+
+
+@app.get("/llm/usage", tags=["data"])
+async def llm_usage():
+    """Return LLM usage totals grouped by purpose, provider, and model."""
+    with db.get_connection() as conn:
+        rows = conn.execute("""SELECT purpose, provider, model, COUNT(*) AS calls,
+            SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out,
+            SUM(latency_ms) AS latency_ms, SUM(cost_usd) AS cost_usd
+            FROM llm_calls GROUP BY purpose, provider, model ORDER BY purpose, provider, model""").fetchall()
+    return {"groups": [dict(r) for r in rows], "totals": {
+        "calls": sum(r["calls"] for r in rows), "tokens_in": sum(r["tokens_in"] or 0 for r in rows),
+        "tokens_out": sum(r["tokens_out"] or 0 for r in rows), "latency_ms": sum(r["latency_ms"] or 0 for r in rows),
+        "cost_usd": sum(r["cost_usd"] or 0 for r in rows),
+    }}
 
 
 @app.get("/export/csv", tags=["export"])

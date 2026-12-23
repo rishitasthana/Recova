@@ -473,3 +473,30 @@ class TestMetricsEndpoint:
         data = resp.json()
         assert data["total_events"] >= 1
         assert data["revenue_at_risk_paise"] > 0
+
+
+class TestTraceAndUsageEndpoints:
+    def test_decision_trace_returns_audit_shape(self, client):
+        response = client.post("/simulate", json={"event_id": "trace-event", "subscription_id": "trace-sub"})
+        assert response.status_code == 200
+        decision_id = response.json()["decision"]["id"]
+        trace = client.get(f"/decisions/{decision_id}/trace")
+        assert trace.status_code == 200
+        body = trace.json()
+        assert body["decision_id"] == decision_id
+        assert {"rule_decision", "llm_decision", "final_decision", "decision_source", "agent_trace", "llm_calls", "guard", "citations"} <= body.keys()
+        assert "violations" in body["guard"] and "repairs" in body["guard"]
+
+    def test_decision_trace_returns_404_for_unknown_id(self, client):
+        response = client.get("/decisions/999999/trace")
+        assert response.status_code == 404
+
+    def test_llm_usage_groups_and_totals(self, client):
+        from recova import db
+        db.log_llm_call({"purpose": "advisor", "provider": "mock", "model": "test", "prompt_hash": "abc", "tokens_in": 11, "tokens_out": 7, "latency_ms": 9, "cost_usd": 0.01, "validated": True})
+        response = client.get("/llm/usage")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["totals"]["calls"] == 1
+        assert body["totals"]["tokens_in"] == 11
+        assert body["groups"][0]["purpose"] == "advisor"
