@@ -25,6 +25,8 @@ DATABASE_PATH = os.getenv("DATABASE_PATH", "data/recova.db")
 # Module-level override set by init_db(db_path=...) for test isolation.
 # When non-None, all get_connection() calls use this path instead of DATABASE_PATH.
 _override_path: str | None = None
+_eval_connection: sqlite3.Connection | None = None
+_eval_connection_path: str | None = None
 
 
 def get_db_path() -> str:
@@ -38,17 +40,33 @@ def get_db_path() -> str:
 
 def reset_db_path() -> None:
     """Clear the test-isolation override, reverting to DATABASE_PATH."""
-    global _override_path
+    global _override_path, _eval_connection, _eval_connection_path
+    if _eval_connection is not None:
+        _eval_connection.close()
+    _eval_connection = None
+    _eval_connection_path = None
     _override_path = None
 
 
 @contextmanager
 def get_connection():
     """Context manager yielding a SQLite connection with FK enforcement on."""
-    conn = sqlite3.connect(get_db_path())
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")  # safe for concurrent readers
+    global _eval_connection, _eval_connection_path
+    path = get_db_path()
+    persistent = os.getenv("RECOVA_EVAL_PERSISTENT_DB") == "1"
+    if persistent:
+        if _eval_connection is None or _eval_connection_path != path:
+            if _eval_connection is not None:
+                _eval_connection.close()
+            _eval_connection = sqlite3.connect(path)
+            _eval_connection.row_factory = sqlite3.Row
+            _eval_connection.execute("PRAGMA foreign_keys = ON")
+            _eval_connection_path = path
+        conn = _eval_connection
+    else:
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
     try:
         yield conn
         conn.commit()
@@ -56,7 +74,8 @@ def get_connection():
         conn.rollback()
         raise
     finally:
-        conn.close()
+        if not persistent:
+            conn.close()
 
 
 DDL = """
@@ -205,6 +224,7 @@ def init_db(db_path: str | None = None) -> None:
     if db_path is not None:
         _override_path = db_path
     with get_connection() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(DDL)
         # Additive migrations keep existing Phase 1 databases readable.
         decision_columns = {row["name"] for row in conn.execute("PRAGMA table_info(decisions)")}

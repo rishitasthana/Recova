@@ -179,15 +179,19 @@ class MockProvider(BaseProvider):
     def __init__(self, mode: str = "cooperative", **kwargs: Any) -> None:
         kwargs.setdefault("model", "mock-deterministic")
         super().__init__(**kwargs)
-        if mode not in {"cooperative", "adversarial"}:
-            raise ValueError("MockProvider mode must be cooperative or adversarial")
+        if mode not in {"cooperative", "cooperative-with-tools", "adversarial"}:
+            raise ValueError("MockProvider mode must be cooperative, cooperative-with-tools, or adversarial")
         self.mode = mode
         self.scripted_responses: list[str] = []
         self.scripted_tool_calls: list[dict] = []
         # The advisor consumes this deterministic scripted tool-call sequence offline.
-        self.tool_call_sequence = ["get_payment_event", "get_subscription_history",
-                                   "get_customer_segment", "get_recovery_probability",
-                                   "search_policy", "check_policy_bounds"]
+        if mode == "cooperative-with-tools":
+            self.tool_call_sequence = ["get_subscription_history", "check_policy_bounds",
+                                       "search_policy", "get_recovery_probability"]
+        else:
+            self.tool_call_sequence = ["get_payment_event", "get_subscription_history",
+                                       "get_customer_segment", "get_recovery_probability",
+                                       "search_policy", "check_policy_bounds"]
 
     def _request_json(self, system: str, messages: list[dict], schema: type[BaseModel],
                       tools: list[Tool] | None) -> tuple[str, int, int, list[dict]]:
@@ -205,11 +209,11 @@ class MockProvider(BaseProvider):
             elif key == "subtype":
                 vals[key] = "unknown"
             elif key == "confidence":
-                vals[key] = 0.95 if self.mode == "cooperative" else 0.99
+                vals[key] = 0.95 if self.mode in {"cooperative", "cooperative-with-tools"} else 0.99
             elif key in {"rationale", "rationale_text"}:
                 vals[key] = "Transient issuer response; use a bounded recovery action."
             elif key == "action":
-                vals[key] = "retry_scheduled" if self.mode == "cooperative" else "retry_now"
+                vals[key] = "retry_scheduled" if self.mode in {"cooperative", "cooperative-with-tools"} else "retry_now"
             elif key == "retry_at":
                 vals[key] = "2099-01-01T00:00:00+00:00" if self.mode == "adversarial" else None
             elif key == "channel":

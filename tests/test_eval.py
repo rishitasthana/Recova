@@ -1,5 +1,5 @@
 import json
-from eval.run_eval import assert_seed_range, cases, common_uniform, main, _run_case
+from eval.run_eval import assert_seed_range, cases, common_uniform, main, _run_case, retry_delay_hours
 
 
 def test_eval_cases_are_deterministic_and_disjoint():
@@ -69,3 +69,76 @@ def restore_eval_environment():
             os.environ.pop(key, None)
         else:
             os.environ[key] = value
+
+
+def test_tool_using_mock_exercises_agent_trace_ablations(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setenv("LLM_MODEL", "mock-deterministic")
+    monkeypatch.setenv("MOCK_LLM_MODE", "cooperative-with-tools")
+    case = cases(90011, 1)[0]
+    llm_only = _run_case(case, "llm_only", False)
+    full = _run_case(case, "hybrid", False)
+    no_policy = _run_case(case, "hybrid_no_policy", False)
+    no_probability = _run_case(case, "hybrid_no_probability", False)
+
+    full_tools = {item["tool"] for item in full["tool_trace"]}
+    llm_tools = {item["tool"] for item in llm_only["tool_trace"]}
+    assert {
+        "get_subscription_history",
+        "check_policy_bounds",
+        "search_policy",
+        "get_recovery_probability",
+    } <= full_tools
+    assert {"get_subscription_history", "check_policy_bounds", "search_policy", "get_recovery_probability"} <= llm_tools
+    assert full["tool_trace"] != no_policy["tool_trace"]
+    assert full["tool_trace"] != no_probability["tool_trace"]
+    assert any(item["tool"] == "search_policy" and item["unavailable"] for item in no_policy["tool_trace"])
+    assert any(
+        item["tool"] == "get_recovery_probability" and item["unavailable"] for item in no_probability["tool_trace"]
+    )
+    assert full["tool_usage"]["search_policy"] >= 1
+    assert no_policy["unavailable_tools"] >= 1
+    assert no_probability["unavailable_tools"] >= 1
+
+
+def test_retry_delay_tracks_actual_schedule_time():
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
+    assert retry_delay_hours("retry_now", None, now, 0) == 0
+    assert retry_delay_hours("retry_scheduled", now + timedelta(hours=72), now, 2) == 72
+
+
+def test_estimate_rejects_unknown_model_price(monkeypatch, capsys):
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    monkeypatch.setenv("LLM_MODEL", "unpriced-model")
+    with pytest.raises(SystemExit, match="No price found"):
+        main(["--estimate", "--n", "10", "--systems", "hybrid", "--seeds", "90011"])
+
+
+def test_max_cost_refuses_unknown_model_price(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    monkeypatch.setenv("LLM_MODEL", "unpriced-model")
+    with pytest.raises(SystemExit, match="No price found"):
+        main(["--n", "10", "--systems", "hybrid", "--seeds", "90011", "--max-cost-usd", "1"])
+
+
+def test_estimate_supports_system_subset_and_seed_subset(monkeypatch, capsys):
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setenv("LLM_MODEL", "mock-deterministic")
+    assert main(["--estimate", "--n", "5", "--systems", "rules,hybrid", "--seeds", "90011"]) == 0
+    output = capsys.readouterr().out
+    assert '"rules": 0' in output
+    assert '"hybrid": 20' in output
+
+
+def test_harm_penalty_assumptions_default_to_zero():
+    from eval.config import (
+        BOUND_VIOLATION_PENALTY_PAISE,
+        EXCESS_CONTACT_PENALTY_PAISE,
+        HARD_PERMANENT_RETRY_PENALTY_PAISE,
+    )
+
+    assert BOUND_VIOLATION_PENALTY_PAISE == 0
+    assert EXCESS_CONTACT_PENALTY_PAISE == 0
+    assert HARD_PERMANENT_RETRY_PENALTY_PAISE == 0

@@ -1,4 +1,7 @@
 PYTHON ?= python
+comma := ,
+DEFAULT_EVAL_SYSTEMS := rules$(comma)llm_only$(comma)hybrid_no_policy$(comma)hybrid_no_probability$(comma)hybrid
+DEFAULT_REAL_SYSTEMS := llm_only$(comma)hybrid_no_policy$(comma)hybrid_no_probability$(comma)hybrid
 .PHONY: setup gen-data train eval eval-estimate eval-mock eval-real batch api dashboard test clean index llm-smoke
 setup:
 	$(PYTHON) -m pip install -r requirements.txt
@@ -9,11 +12,11 @@ train:
 	$(PYTHON) scripts/train_recovery_model.py --data data/recovery_history_seed_50000_n_20000.csv --seed 50000
 eval: eval-mock
 eval-estimate:
-	$(PYTHON) -m eval.run_eval --estimate --n $(or $(N),2000)
+	$(PYTHON) -m eval.run_eval --estimate --n $(or $(N),2000) --systems $(or $(SYSTEMS),$(DEFAULT_EVAL_SYSTEMS)) --seeds $(or $(SEEDS),90001 90002 90003)
 eval-mock:
-	LLM_PROVIDER=mock $(PYTHON) -m eval.run_eval --n $(or $(N),2000) $(if $(MAX_CASES),--max-cases $(MAX_CASES),) $(if $(MAX_COST_USD),--max-cost-usd $(MAX_COST_USD),) --robustness
+	LLM_PROVIDER=mock MOCK_LLM_MODE=cooperative-with-tools $(PYTHON) -m eval.run_eval --n $(or $(N),2000) --systems $(or $(SYSTEMS),$(DEFAULT_EVAL_SYSTEMS)) --seeds $(or $(SEEDS),90001 90002 90003) $(if $(MAX_CASES),--max-cases $(MAX_CASES),) $(if $(MAX_COST_USD),--max-cost-usd $(MAX_COST_USD),) --robustness
 eval-real:
-	$(PYTHON) -m eval.run_eval --real --n $(or $(N),250) $(if $(MAX_CASES),--max-cases $(MAX_CASES),) --max-cost-usd $(or $(MAX_COST_USD),10)
+	$(PYTHON) -m eval.run_eval --real --n $(or $(N),250) --systems $(or $(SYSTEMS),$(DEFAULT_REAL_SYSTEMS)) --seeds $(or $(SEEDS),90001 90002 90003) $(if $(MAX_CASES),--max-cases $(MAX_CASES),) --max-cost-usd $(or $(MAX_COST_USD),10)
 batch:
 	$(PYTHON) scripts/batch_runner.py
 api:
