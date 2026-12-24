@@ -165,12 +165,35 @@ def _provider_meta():
     return os.getenv("LLM_PROVIDER", "mock"), os.getenv("LLM_MODEL", "mock-deterministic")
 
 
-def _run_case(case, system, robust, *, include_timeline=False):
-    from recova.rag import build_index
+def _sha256_file(path: Path) -> str:
+    if not path.is_file():
+        return "missing"
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
-    offline_index = Path("data/eval-index")
-    if not (offline_index / "metadata.json").exists():
-        build_index(index_dir=offline_index, embedder_name="hashing-tfidf")
+
+def _policy_index_hash(index_dir: Path) -> str:
+    metadata_path = index_dir / "metadata.json"
+    vectors_path = index_dir / "vectors.npy"
+    if not metadata_path.is_file() or not vectors_path.is_file():
+        return "missing"
+    digest = hashlib.sha256()
+    for path in (metadata_path, vectors_path):
+        digest.update(path.name.encode("utf-8"))
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _run_case(case, system, robust, *, include_timeline=False):
+    offline_index = Path(os.getenv("POLICY_INDEX_DIR", "data/index"))
+    needs_policy_index = system in {"hybrid", "hybrid_no_probability", "llm_only"}
+    if needs_policy_index and (
+        not (offline_index / "metadata.json").is_file() or not (offline_index / "vectors.npy").is_file()
+    ):
+        raise FileNotFoundError(f"Policy index is missing at {offline_index}; run build_policy_index.py first")
     os.environ["POLICY_INDEX_DIR"] = str(offline_index)
     os.environ["EMBEDDER"] = "hashing-tfidf"
     from recova import db
@@ -571,6 +594,8 @@ def main(argv=None):
     parser.add_argument("--max-cost-usd", type=float, default=None)
     parser.add_argument("--systems", default=",".join(SYSTEMS), help="comma-separated system names")
     parser.add_argument("--guard-spacing-hours", type=int, default=1)
+    parser.add_argument("--allow-missing-model", action="store_true",
+                        help="allow systems needing the recovery probability tool to run without its artifact")
     parser.add_argument("--real", action="store_true")
     parser.add_argument("--results-root", default="eval/results")
     parser.add_argument("--robustness", action="store_true")
@@ -624,6 +649,21 @@ def main(argv=None):
             )
         )
         return 0
+    model_path = Path(os.getenv("RECOVERY_MODEL_PATH", "models/recovery_model.joblib"))
+    policy_index_dir = Path(os.getenv("POLICY_INDEX_DIR", "data/index"))
+    model_sha256 = _sha256_file(model_path)
+    policy_index_sha256 = _policy_index_hash(policy_index_dir)
+    probability_systems = {"hybrid", "hybrid_no_policy", "llm_only"}
+    policy_systems = {"hybrid", "hybrid_no_probability", "llm_only"}
+    if probability_systems.intersection(systems) and model_sha256 == "missing" and not args.allow_missing_model:
+        raise SystemExit(
+            f"Recovery model artifact is missing at {model_path}; run train_recovery_model.py first "
+            "or pass --allow-missing-model to record the probability tool as unavailable"
+        )
+    if policy_systems.intersection(systems) and policy_index_sha256 == "missing":
+        raise SystemExit(
+            f"Policy index is missing at {policy_index_dir}; run build_policy_index.py first"
+        )
     if args.real and provider == "mock":
         raise SystemExit("--real requires LLM_PROVIDER=anthropic or openai-compatible")
     os.environ["LLM_PROVIDER"] = "mock" if not args.real else provider
@@ -760,6 +800,12 @@ def main(argv=None):
         "date": datetime.now(timezone.utc).isoformat(),
             "guard_spacing_hours": args.guard_spacing_hours,
         "partial": partial,
+        "model_artifact_sha256": model_sha256,
+        "policy_index_sha256": policy_index_sha256,
+        "tool_availability": {
+            "get_recovery_probability": model_sha256 != "missing",
+            "search_policy": policy_index_sha256 != "missing",
+        },
     }
     payload = {
         "metadata": metadata,
@@ -827,6 +873,8 @@ def main(argv=None):
         "",
         f"Provider: {provider} / {model}; seeds {args.seeds}; N={args.n} per seed; guard spacing {args.guard_spacing_hours} "
         f"{'hour' if args.guard_spacing_hours == 1 else 'hours'}; commit `{commit}`.",
+        f"Model artifact SHA-256: `{model_sha256}`; policy index SHA-256: `{policy_index_sha256}`; "
+        f"tool availability: `get_recovery_probability={model_sha256 != 'missing'}`, `search_policy={policy_index_sha256 != 'missing'}`.",
         "",
         "## System metrics",
         "",

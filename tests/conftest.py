@@ -87,3 +87,9 @@ def sample_payment_event(test_db):
         "raw_payload": "{}",
     })
     return event_id
+
+
+@pytest.fixture(autouse=True)
+def isolated_llm_cache(tmp_path, monkeypatch):
+    """Keep generated provider cache state inside each test's temporary directory."""
+    monkeypatch.setenv("LLM_CACHE_DIR", str(tmp_path / "llm_cache"))

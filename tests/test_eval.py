@@ -1,6 +1,35 @@
 import json
+import pytest
 from pathlib import Path
 from eval.run_eval import assert_seed_range, cases, common_uniform, main, _run_case, retry_delay_hours
+from scripts.generate_history import generate_history
+from scripts.train_recovery_model import train_model
+
+
+@pytest.fixture(scope="session")
+def small_recovery_model(tmp_path_factory):
+    """Train offline from 50k-series seeds, disjoint from eval's 90k-series cases."""
+    from recova.recovery_model import clear_model_cache
+
+    root = tmp_path_factory.mktemp("eval-small-recovery-model")
+    history = generate_history(2000, 50010, root / "history.csv")
+    train_model(history, root / "artifact", seed=50010, permutation_repeats=1)
+    artifact = root / "artifact" / "recovery_model.joblib"
+    assert artifact.is_file()
+    clear_model_cache()
+    yield artifact
+    clear_model_cache()
+
+
+@pytest.fixture(autouse=True)
+def isolated_eval_artifacts(tmp_path, monkeypatch, small_recovery_model):
+    """Give eval tests fresh offline policy-index and model settings."""
+    from recova.rag import build_index
+
+    index_dir = tmp_path / "policy-index"
+    build_index(index_dir=index_dir, embedder_name="hashing-tfidf")
+    monkeypatch.setenv("POLICY_INDEX_DIR", str(index_dir))
+    monkeypatch.setenv("RECOVERY_MODEL_PATH", str(small_recovery_model))
 
 
 def test_eval_cases_are_deterministic_and_disjoint():
@@ -72,9 +101,6 @@ def test_mock_ci_smoke_finishes_and_writes_outputs(tmp_path, monkeypatch):
 
 
 import os
-import pytest
-
-
 @pytest.fixture(autouse=True)
 def restore_eval_environment():
     keys = [
@@ -96,7 +122,7 @@ def restore_eval_environment():
             os.environ[key] = value
 
 
-def test_tool_using_mock_exercises_agent_trace_ablations(monkeypatch):
+def test_tool_using_mock_exercises_agent_trace_ablations(monkeypatch, small_recovery_model):
     monkeypatch.setenv("LLM_PROVIDER", "mock")
     monkeypatch.setenv("LLM_MODEL", "mock-deterministic")
     monkeypatch.setenv("MOCK_LLM_MODE", "cooperative-with-tools")
@@ -124,6 +150,40 @@ def test_tool_using_mock_exercises_agent_trace_ablations(monkeypatch):
     assert full["tool_usage"]["search_policy"] >= 1
     assert no_policy["unavailable_tools"] >= 1
     assert no_probability["unavailable_tools"] >= 1
+    assert small_recovery_model.is_file()
+
+
+def test_eval_requires_recovery_model_unless_explicitly_allowed(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setenv("LLM_MODEL", "mock-deterministic")
+    monkeypatch.setenv("MOCK_LLM_MODE", "cooperative-with-tools")
+    monkeypatch.setenv("RECOVERY_MODEL_PATH", str(tmp_path / "missing.joblib"))
+    with pytest.raises(SystemExit, match="run train_recovery_model.py first"):
+        main(["--n", "1", "--seeds", "90011", "--systems", "hybrid", "--results-root", str(tmp_path / "fail")])
+
+    assert main([
+        "--n", "1", "--seeds", "90011", "--systems", "hybrid",
+        "--allow-missing-model", "--results-root", str(tmp_path / "allowed"),
+    ]) == 0
+    result_path = next((tmp_path / "allowed").glob("*/results.json"))
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    assert result["metadata"]["model_artifact_sha256"] == "missing"
+    assert len(result["metadata"]["policy_index_sha256"]) == 64
+    assert result["metadata"]["tool_availability"] == {
+        "get_recovery_probability": False,
+        "search_policy": True,
+    }
+    report = result_path.with_name("RESULTS.md").read_text(encoding="utf-8")
+    assert "Model artifact SHA-256: `missing`" in report
+    assert result["metadata"]["policy_index_sha256"] in report
+
+
+def test_eval_requires_policy_index_for_search_systems(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setenv("LLM_MODEL", "mock-deterministic")
+    monkeypatch.setenv("POLICY_INDEX_DIR", str(tmp_path / "missing-index"))
+    with pytest.raises(SystemExit, match="run build_policy_index.py first"):
+        main(["--n", "1", "--seeds", "90011", "--systems", "hybrid", "--results-root", str(tmp_path / "out")])
 
 
 def test_retry_delay_tracks_actual_schedule_time():

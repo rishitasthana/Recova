@@ -84,6 +84,9 @@ def main(argv=None) -> int:
         "n_per_seed": args.n,
         "git_commit": commit,
         "date": datetime.now(timezone.utc).isoformat(),
+        "model_artifact_sha256": reports[1]["metadata"]["model_artifact_sha256"],
+        "policy_index_sha256": reports[1]["metadata"]["policy_index_sha256"],
+        "tool_availability": reports[1]["metadata"]["tool_availability"],
     }
     payload = {"metadata": metadata, "sensitivity": rows}
     (out / "results.json").write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
