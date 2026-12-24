@@ -1,100 +1,191 @@
 # ReCova - Hybrid LLM + Rules Payment Recovery Agent
 
-ReCova processes failed subscription payment events, classifies declines, proposes recovery actions, applies policy checks, simulates actions offline, and records an auditable decision trail.
+[![CI](https://github.com/rishitasthana/Recova/actions/workflows/ci.yml/badge.svg)](https://github.com/rishitasthana/Recova/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.11%20%7C%203.13-blue)
+
+ReCova recovers failed subscription payments. When a payment fails, an LLM advisor agent investigates it with tools (payment history, customer segment, policy search, a recovery-probability model) and proposes an action. A deterministic **policy guard** then checks the proposal against hard business bounds and either allows it, repairs its timing, or overrides it with the rules-engine decision. Every step is stored in an audit trail.
+
+**Design principle: the LLM proposes, the rules dispose.** The model can be clever, but it can never retry a stolen card, contact a customer at 3 a.m., or exceed the retry limit.
+
+The project runs fully offline: payments, declines and recovery outcomes come from a seeded simulator, so no payment-gateway account, credentials or real customer data are involved.
+
+<!-- Add 3-4 screenshots or a short demo GIF here: Agent Trace tab, Evaluation tab, Overview tab. -->
 
 ## What it does
 
-- Accepts generic payment failure events and deduplicates them by event ID.
-- Classifies failures into hard, soft, or unknown tiers.
-- Combines deterministic rules with an optional LLM advisor and local policy retrieval.
-- Applies policy bounds, records repairs and overrides, and runs actions through a seeded simulator.
-- Stores decisions, tool activity, LLM usage, citations, and outcomes in SQLite.
+- Ingests generic payment-failure events and deduplicates them by event ID. Events without a `subscription_id` are rejected at the boundary.
+- **Classifies declines in three tiers:** exact code lookup, a fallback table, and an LLM for unknown codes or free-text gateway messages. The LLM can never trigger a permanent stop; low-confidence output defaults to "soft".
+- **Advisor agent** with a step cap and tool budget, using tool calling over: payment event, subscription history, customer segment, policy bounds, policy search (RAG) and recovery probability.
+- **RAG over synthetic policy clauses.** Every clause has a stable ID (for example `RC-RETRY-01`). The agent must cite clause IDs, and citations that do not exist in the index are stripped and counted.
+- **Calibrated recovery-probability model** (gradient boosting, time-based validation) exposed to the agent as a tool.
+- **Policy guard** (fully deterministic): max retries, stale-payment cutoff, minimum retry spacing, quiet hours, weekly contact limit and a hard "never retry permanent declines" rule. Timing violations are **repaired** by deferring the action to the next allowed time; substantive violations fall back to the rules decision or a stop.
+- **Dunning message generator** for email, SMS and CRM tickets, with a deterministic validator (no invented offers, no legal threats, must contain the payment-link token) and template fallback.
+- **Audit trail** in SQLite: events, classifications, decisions (rule / LLM / final decision and source), agent tool traces, LLM calls with tokens, latency and cost, citations, and outcomes.
+- **FastAPI** service and a **Streamlit** dashboard with decision traces, evaluation results and a policy library.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  I[Event ingestion] --> C[Classifier tiers]
+  I[Event ingestion] --> C[Classifier tiers: code / fallback / LLM]
   C --> A[Advisor agent with tools]
   R[(RAG policy index)] --> A
   M[(Recovery probability model)] --> A
-  A --> G[Policy guard: repair / override]
-  G --> E[Execution simulator]
+  A --> G[Policy guard: allow / repair / override]
+  G --> E[Execution on simulator]
   E --> T[(Audit trail)]
   A --> T
   G --> T
 ```
 
-**Design principle: LLM proposes, rules dispose.** The guard and deterministic policy boundaries remain authoritative.
+| Component | Where |
+| --- | --- |
+| Ingestion, API | `api/main.py` |
+| Classifier, decision rules, guard, pipeline | `recova/` |
+| LLM providers (Anthropic, OpenAI-compatible, mock), agent, message generator | `recova/llm/`, `recova/agent/` |
+| Policy documents and retrieval | `data/policies/`, `recova/rag/` |
+| Simulator and gateway abstraction | `recova/gateway/` |
+| Evaluation harness | `eval/` |
+| Dashboard | `dashboard/app.py` |
 
-## Quick start
+## Quick start (offline, no keys needed)
 
 ```bash
 python -m pip install -r requirements.txt -r requirements-dev.txt
 python scripts/generate_sim_data.py --n 100 --seed 7
 python scripts/build_policy_index.py
+python scripts/generate_history.py --n 20000 --seed 50000
+python scripts/train_recovery_model.py --data data/recovery_history_seed_50000_n_20000.csv --seed 50000
 python scripts/batch_runner.py
 python -m uvicorn api.main:app --reload
 ```
 
-Use a separate terminal for `python -m streamlit run dashboard/app.py`.
+In a second terminal: `python -m streamlit run dashboard/app.py`
 
-### Windows without make
+Run the tests: `python -m pytest -v`
 
-Run from the repository root in PowerShell. To use a virtual environment, replace `python` with `\.venv\Scripts\python.exe`.
-
-```powershell
-python -m pip install -r requirements.txt -r requirements-dev.txt
-python scripts/generate_sim_data.py --n 2000 --seed 42
-python scripts/build_policy_index.py
-python scripts/generate_history.py --n 20000 --seed 50000
-python scripts/train_recovery_model.py --data data/recovery_history_seed_50000_n_20000.csv --seed 50000
-python -m eval.run_eval --estimate --n 2000 --systems rules_original,rules_guarded,llm_only,hybrid_no_policy,hybrid_no_probability,hybrid --seeds 90001,90002,90003
-python -m eval.run_eval --n 2000 --systems rules_original,rules_guarded,llm_only,hybrid_no_policy,hybrid_no_probability,hybrid --seeds 90001,90002,90003 --robustness
-python -m eval.run_eval --real --n 250 --systems llm_only,hybrid_no_policy,hybrid_no_probability,hybrid --seeds 90001,90002,90003 --max-cost-usd 10
-python scripts/llm_smoke_test.py
-python -m eval.diagnose_violations --n 500 --seeds 90001 90002 90003
-python -m pytest -v
-```
+`make` targets exist for most of these (`make index`, `make train`, `make test`, `make eval-mock`). On Windows without `make`, use the `python` commands shown here and under Evaluation. If you use a virtual environment on Windows, replace `python` with `.\.venv\Scripts\python.exe`.
 
 ## Configuration
 
-`DECISION_MODE` supports `rules` (default), `llm`, `hybrid`, and `rules_guarded`. `LLM_PROVIDER` supports `mock`, `openai-compatible`, and `anthropic`; configure `LLM_MODEL`, `LLM_BASE_URL` where applicable, and the matching provider key environment variable. `MOCK_LLM_MODE=cooperative-with-tools` exercises tool calls offline. Set `EMBEDDER=hashing-tfidf` for deterministic, offline retrieval; `sentence-transformer` downloads a model and is not used in CI. `DATABASE_PATH` selects the SQLite file and `WEBHOOK_SECRET` enables webhook HMAC validation.
+Copy `.env.example` to `.env`. Never commit `.env`.
 
-Mock runs are plumbing checks only. They do not measure LLM performance. Real provider calls can cost money; `scripts/llm_smoke_test.py` and real evaluation make external calls. CI uses only the mock provider and offline embedder.
+| Variable | Purpose |
+| --- | --- |
+| `DECISION_MODE` | `rules` (default), `llm`, `hybrid` or `rules_guarded` |
+| `LLM_PROVIDER` | `mock`, `openai-compatible` or `anthropic` |
+| `LLM_MODEL`, `LLM_BASE_URL` | Model name; base URL for OpenAI-compatible servers (including local ones) |
+| API key variable | The key matching the chosen provider |
+| `EMBEDDER` | `hashing-tfidf` (offline, deterministic, used in CI) or `sentence-transformer` (downloads a model) |
+| `MOCK_LLM_MODE` | `cooperative`, `cooperative-with-tools` or `adversarial`, for offline testing |
+| `DATABASE_PATH` | SQLite file location |
+| `WEBHOOK_SECRET` | Enables HMAC validation on the ingestion endpoint |
 
-## Evaluation method summary
+Per-token prices for cost tracking live in `data/llm_prices.json`. Fill them in from your provider's pricing page; evaluation cost estimates refuse to run with unknown prices.
 
-Evaluation uses identical seeded cases, fresh SQLite databases, and common random numbers across systems. The rules-only system is reported as `rules_original`; `rules_guarded` is the primary baseline for judging the advisor. Results include raw and compliant recovery, paired bootstrap comparisons, safety metrics, tool usage, costs, and a guard-spacing sensitivity sweep. See [docs/EVAL_METHOD.md](docs/EVAL_METHOD.md) for definitions and assumptions.
+> **The mock provider is not a real LLM.** It exists so tests and CI can run offline. Mock runs check plumbing only and say nothing about LLM performance.
 
-## Limitations
+## Evaluation
 
-Data is synthetic and generated by a simulator. Simulator assumptions shape the outcomes. Mock results are not LLM results, and evaluation results do not generalize to real payment performance. No fairness or drift analysis has been done. The dashboard cache can show stale data until refreshed.
+The harness compares systems on identical, seeded, held-out cases with a fresh database per run.
 
-## API endpoints
+| System | Description |
+| --- | --- |
+| `rules_original` | The original deterministic rules, no guard |
+| `rules_guarded` | The same rules passed through the guard and repair logic. **The fair baseline for judging the LLM.** |
+| `llm_only` | LLM advisor with guard enforcement off; violations are still measured |
+| `hybrid_no_policy` | Hybrid with policy search disabled |
+| `hybrid_no_probability` | Hybrid with the recovery model disabled |
+| `hybrid` | Full system |
 
-- `GET /health`
-- `POST /webhook`, `POST /simulate`, `POST /recover`
-- `GET /events`, `GET /metrics`, `GET /rules`
-- `GET /policy/search?q=...&k=...`
-- `GET /decisions/{id}/trace`
-- `GET /llm/usage`
-- `GET /export/csv`, `GET /export/json`
+**Method.** Same cases for every system; common random numbers (a simulated outcome depends only on the case, attempt, action and delay bucket, so identical decisions get identical outcomes); episodes that unfold over up to 14 days; evaluation seeds kept disjoint from the recovery-model training seeds; 3 seeds with bootstrap 95% confidence intervals and paired differences.
 
-## Project structure
+**Metrics.** Raw and compliant recovery rate (compliant counts only episodes where every action stayed within bounds), wasted retries per recovery, bound-violation rate, retries sent to permanent declines, time to recovery, guard override and repair rates, citation validity, message-validator pass rate, latency, tokens and cost per 1,000 decisions, classification accuracy on ambiguous messages, and a prompt-injection robustness set. The attributable compromise rate counts a case only when the injected text caused a violation that the uninjected run did not have.
 
-`api/` contains the FastAPI service; `recova/` contains classification, decision, guard, simulator, agent, and storage code; `data/policies/` contains synthetic policy clauses; `data/index/` holds the generated local index; `scripts/` contains data, model, and smoke utilities; `eval/` contains the offline evaluation harness; `dashboard/` contains the Streamlit UI; `tests/` contains the automated suite.
+**Sensitivity.** The guard's minimum retry spacing was revised after the first evaluation run (see "What broke"), so results are reported at both 1 hour and 24 hours.
+
+Full definitions and assumptions: [docs/EVAL_METHOD.md](docs/EVAL_METHOD.md).
+
+```bash
+# Check the estimated cost first; this exits with an error if model prices are missing
+python -m eval.run_eval --estimate --n 50 --systems rules_guarded,hybrid --seeds 90001
+
+# Offline plumbing check with the mock provider
+python -m eval.run_eval --n 500 --systems rules_original,rules_guarded,llm_only,hybrid --seeds 90001,90002,90003
+
+# Small real run with a hard cost cap (needs an API key, trained model and policy index)
+python -m eval.run_eval --real --n 50 --systems rules_guarded,hybrid --seeds 90001 --max-cost-usd 2
+```
+
+The harness refuses to run systems that need the recovery model or policy index if those artifacts are missing, and records their hashes in every results file.
 
 ## Results
 
-**Real-provider results pending.** No real-provider evaluation has been run for this repository snapshot. Mock reports are available under `eval/results/` and are explicitly plumbing checks only.
+### Recovery-probability model (simulated data, time-based split)
 
-## What Broke
+| Metric | Calibrated model | Subtype-only baseline |
+| --- | ---: | ---: |
+| ROC-AUC | 0.854 | 0.824 |
+| PR-AUC | 0.707 | 0.629 |
+| Brier score (lower is better) | 0.148 | 0.155 |
 
-- Hybrid proposals without a retry timestamp inherited the rules' timestamp after validation and bypassed the guard. Validation now checks the effective timestamp before inheritance.
-- The violation metric counted per episode for some systems and per decision for others, and omitted retry timing in a post-action check. The evaluation measurement path was made consistent.
-- A 24-hour guard spacing constant conflicted with the documented 1-hour rule backoff and made the guard look like it cost 73% of recovery. This was an artifact, fixed by aligning constants, repairing timing violations instead of stopping, and adding a sensitivity sweep.
-- Time-to-recovery was a constant 1.0 day because the episode time model was too coarse. Retry delays and backoff now affect the measured time.
-- A baseline without the guard conflated guard effects with LLM effects. `rules_guarded` now isolates the guard contribution.
-- Event ID deduplication is required to make webhook retries safe.
-- The dashboard uses caching; refresh or clear its cache after new events if displayed data is stale.
+Trained on 14,000 rows, calibrated on 3,000 and validated on 3,000 later rows. Because the data is generated by a simulator, the model mainly learns the simulator's structure. See [docs/MODEL_CARD.md](docs/MODEL_CARD.md).
+
+### Retrieval
+
+With the offline embedder, the correct policy clause is in the top 3 results for 12 of 12 test queries (11 of 12 at rank 1).
+
+### System comparison
+
+**Real-provider results pending.** No real-LLM evaluation has been run on this snapshot. Reports under `eval/results/` from the mock provider are plumbing checks and are labelled as such.
+
+<!-- When a real run exists, add: provider/model, N and seeds, a table of raw and compliant recovery with paired CIs vs rules_guarded, violation rates, cost and latency per 1,000 decisions, and the compromise rates. Report the result as measured, even if the LLM does not beat rules_guarded. -->
+
+## Limitations
+
+- All data is synthetic and produced by a simulator. Simulator assumptions (recovery probabilities by decline type, timing and segment) shape every result, and small changes can move numbers a lot.
+- Results say nothing about real-world payment performance.
+- The policy documents are synthetic, written for this project.
+- Mock-provider results do not measure LLM quality.
+- Harm from rule violations (churn, issuer penalties, complaints) is not modelled; optional penalty weights default to zero and are assumptions, not measurements.
+- No fairness or drift analysis has been done.
+- The dashboard caches reads; use the refresh button after new events.
+
+## What broke (and what it taught)
+
+- **Guard bypass.** Hybrid proposals with no retry timestamp passed validation, then inherited the rules' 1-hour timestamp afterwards. The effective action and timestamp are now validated together.
+- **Inconsistent violation metric.** Violations were counted per episode for some systems and per decision for others, and a post-action check omitted retry timing. One measurement path now serves every system.
+- **Guard constant conflicted with the documented rules.** A 24-hour minimum spacing against a documented 1-hour backoff made the guard appear to cost 73% of recovery, which was an artifact. Fixed by aligning the constants, repairing timing violations instead of stopping, and adding a sensitivity sweep. The constants were changed after seeing the first run, and the docs say so.
+- **Constant time-to-recovery.** A coarse time model reported exactly 1.0 day for every system. Retry delays now apply.
+- **Unfair baseline.** Comparing the guarded hybrid against an unguarded rules system mixed the guard's effect with the LLM's. `rules_guarded` isolates it.
+- **CI-only failure.** A test passed locally only because a gitignored model file existed. Tests now build their own artifacts, and the evaluation refuses to run with missing ones, so a missing model can no longer silently turn the full hybrid into the "no probability" ablation.
+- **Idempotency.** Webhooks can redeliver; a unique event ID plus a `rowcount` check deduplicates safely.
+
+## API
+
+- `GET /health`
+- `POST /webhook` (event ingestion), `POST /simulate`, `POST /recover`
+- `GET /events`, `GET /metrics`, `GET /rules`
+- `GET /decisions/{id}/trace` (rule, LLM and final decisions, tool steps, guard repairs, citations)
+- `GET /llm/usage` (calls, tokens, cost by purpose and model)
+- `GET /policy/search?q=...&k=...`
+- `GET /export/csv`, `GET /export/json`
+
+Interactive docs at `/docs` when the server is running.
+
+## Project structure
+
+```
+api/            FastAPI service
+recova/         classifier, rules, guard, pipeline, agent, LLM providers, RAG, simulator
+data/policies/  synthetic policy clauses (with stable IDs)
+scripts/        data generation, training, indexing, smoke test
+eval/           evaluation harness, sweeps, diagnostics
+dashboard/      Streamlit UI
+docs/           architecture, evaluation method, model card
+tests/          pytest suite (runs offline; CI uses the mock provider)
+```
+
+## License
+
+Add a license file (for example MIT) before sharing the repository publicly.
