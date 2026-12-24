@@ -2,8 +2,8 @@
 api/main.py — FastAPI application: webhook receiver + read endpoints.
 
 Webhook idempotency:
-  Razorpay can redeliver the same webhook. The UNIQUE constraint on
-  payment_events.razorpay_event_id catches duplicates at the DB layer.
+  generic gateway can redeliver the same webhook. The UNIQUE constraint on
+  payment_events.event_id catches duplicates at the DB layer.
   db.insert_payment_event() returns None for a duplicate; the endpoint
   returns 200 immediately without reprocessing.
 
@@ -21,12 +21,13 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 
 from recova import db
 from recova.pipeline import process_failed_payment
+from recova.rag import search_policy
 
 load_dotenv()
 
@@ -36,7 +37,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET", "")
+
+def _json_or_value(value):
+    if value is None:
+        return None
+    try:
+        return json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return value
+
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 
 
 @asynccontextmanager
@@ -50,7 +60,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="ReCova — AI Revenue Recovery Agent",
-    description="Detects, classifies, and recovers failed Razorpay subscription payments.",
+    description="Detects, classifies, and recovers failed generic gateway subscription payments.",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -69,11 +79,11 @@ app.add_middleware(
 
 def _verify_webhook_signature(body: bytes, signature: str, secret: str) -> bool:
     """
-    Verify Razorpay webhook signature.
+    Verify generic gateway webhook signature.
     HMAC-SHA256 of the raw request body using the webhook secret.
     """
     if not secret:
-        logger.warning("[webhook] RAZORPAY_WEBHOOK_SECRET not set — skipping signature check")
+        logger.warning("[webhook] WEBHOOK_SECRET not set — skipping signature check")
         return True  # allow in dev mode
     expected = hmac.new(
         key=secret.encode("utf-8"),
@@ -84,7 +94,7 @@ def _verify_webhook_signature(body: bytes, signature: str, secret: str) -> bool:
 
 
 def _extract_event_data(event_type: str, payload: dict, raw_body: str) -> dict:
-    """Extract structured fields from a Razorpay webhook payload."""
+    """Extract structured fields from a generic gateway webhook payload."""
     payment = payload.get("payment", {}).get("entity", {})
     subscription = payload.get("subscription", {}).get("entity", {})
 
@@ -97,7 +107,7 @@ def _extract_event_data(event_type: str, payload: dict, raw_body: str) -> dict:
     }
 
     return {
-        "razorpay_event_id": payload.get("id") or f"evt_{payment.get('id', 'unknown')}",
+        "event_id": payload.get("id") or f"evt_{payment.get('id', 'unknown')}",
         "payment_id": payment.get("id"),
         "subscription_id": (
             payment.get("subscription_id")
@@ -129,16 +139,16 @@ async def health():
 @app.post("/webhook", tags=["webhook"])
 async def receive_webhook(request: Request):
     """
-    Razorpay webhook receiver.
+    generic gateway webhook receiver.
 
     Handles:
       - payment.failed   → classify → decide → execute recovery action
       - payment.captured → record only (for comparison/metrics)
 
-    Returns 200 immediately in all cases (Razorpay will retry on non-2xx).
+    Returns 200 immediately in all cases (generic gateway will retry on non-2xx).
     """
     body = await request.body()
-    signature = request.headers.get("X-Razorpay-Signature", "")
+    signature = request.headers.get("X-Webhook-Signature", "")
 
     if not _verify_webhook_signature(body, signature, WEBHOOK_SECRET):
         logger.warning("[webhook] Invalid signature — rejected")
@@ -157,26 +167,28 @@ async def receive_webhook(request: Request):
         return Response(status_code=200)
 
     event_data = _extract_event_data(event_type, payload, body.decode("utf-8"))
+    if not event_data.get("subscription_id"):
+        raise HTTPException(status_code=422, detail="subscription_id is required")
 
     # Insert — returns None if this is a duplicate delivery
     event_id = db.insert_payment_event(event_data)
     if event_id is None:
         logger.info(
             "[webhook] Duplicate event %s — skipped",
-            event_data["razorpay_event_id"],
+            event_data["event_id"],
         )
         return {"status": "duplicate", "skipped": True}
 
     logger.info(
         "[webhook] Stored event %s (type=%s payment=%s)",
-        event_data["razorpay_event_id"], event_type, event_data["payment_id"],
+        event_data["event_id"], event_type, event_data["payment_id"],
     )
 
     # Process failed payments through the full pipeline
     if event_type == "payment.failed":
         result = process_failed_payment(event_id)
         if result.error:
-            # Pipeline error is logged but we still return 200 so Razorpay doesn't retry
+            # Pipeline error is logged but we still return 200 so generic gateway doesn't retry
             logger.error("[webhook] Pipeline error for event %d: %s", event_id, result.error)
         return {
             "status": "processed",
@@ -226,9 +238,9 @@ async def simulate_event(payload: dict):
     """
     import uuid
     payment_id = payload.get("payment_id") or f"pay_sim_{uuid.uuid4().hex[:14]}"
-    razorpay_event_id = payload.get("razorpay_event_id") or f"evt_sim_{uuid.uuid4().hex[:14]}"
+    event_id = payload.get("event_id") or f"evt_sim_{uuid.uuid4().hex[:14]}"
     event_data = {
-        "razorpay_event_id": razorpay_event_id,
+        "event_id": event_id,
         "payment_id": payment_id,
         "subscription_id": payload.get("subscription_id") or f"sub_sim_{uuid.uuid4().hex[:8]}",
         "customer_id": payload.get("customer_id") or "cust_sim_user",
@@ -291,6 +303,66 @@ async def recover_payment(payload: dict):
 async def get_rules():
     """Return all deterministic decision rules and their execution statistics."""
     return db.get_rules_summary()
+
+
+@app.get("/policy/search", tags=["policy"])
+async def policy_search(q: str = Query(min_length=1), k: int = Query(default=5, ge=1, le=20)):
+    """Search the locally built clause-level synthetic policy index."""
+    try:
+        return search_policy(q, k)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=503, detail="Policy index is not built; run make index") from exc
+
+
+@app.get("/decisions/{decision_id}/trace", tags=["data"])
+async def decision_trace(decision_id: int):
+    """Return the persisted decision, agent, LLM, guard, and citation audit."""
+    with db.get_connection() as conn:
+        decision = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
+        if decision is None:
+            raise HTTPException(status_code=404, detail="Decision not found")
+        row = dict(decision)
+        classification = conn.execute(
+            "SELECT payment_event_id FROM classifications WHERE id = ?", (row["classification_id"],)
+        ).fetchone()
+        event_id = classification["payment_event_id"] if classification else None
+        trace = conn.execute(
+            "SELECT step, tool, args_json, result_json, created_at FROM agent_trace WHERE decision_id = ? ORDER BY step",
+            (decision_id,),
+        ).fetchall()
+        calls = conn.execute(
+            "SELECT purpose, provider, model, tokens_in, tokens_out, latency_ms, cost_usd FROM llm_calls WHERE event_id = ? ORDER BY id",
+            (event_id,),
+        ).fetchall() if event_id is not None else []
+    return {
+        "decision_id": decision_id,
+        "rule_decision": _json_or_value(row["rule_decision"]),
+        "llm_decision": _json_or_value(row["llm_decision"]),
+        "final_decision": _json_or_value(row["final_decision"]) or row["decision"],
+        "decision_source": row["decision_source"],
+        "agent_trace": [{"step": r["step"], "tool": r["tool"], "args": _json_or_value(r["args_json"]),
+                         "result": _json_or_value(r["result_json"]), "created_at": r["created_at"]} for r in trace],
+        "llm_calls": [dict(r) for r in calls],
+        "guard": {"violations": json.loads(row["guard_violations_json"] or "[]"),
+                  "repairs": json.loads(row["guard_repair_json"] or "null"),
+                  "overridden": row["decision_source"] == "guard_override"},
+        "citations": {"total": row["citation_total"], "valid": row["citation_valid"]},
+    }
+
+
+@app.get("/llm/usage", tags=["data"])
+async def llm_usage():
+    """Return LLM usage totals grouped by purpose, provider, and model."""
+    with db.get_connection() as conn:
+        rows = conn.execute("""SELECT purpose, provider, model, COUNT(*) AS calls,
+            SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out,
+            SUM(latency_ms) AS latency_ms, SUM(cost_usd) AS cost_usd
+            FROM llm_calls GROUP BY purpose, provider, model ORDER BY purpose, provider, model""").fetchall()
+    return {"groups": [dict(r) for r in rows], "totals": {
+        "calls": sum(r["calls"] for r in rows), "tokens_in": sum(r["tokens_in"] or 0 for r in rows),
+        "tokens_out": sum(r["tokens_out"] or 0 for r in rows), "latency_ms": sum(r["latency_ms"] or 0 for r in rows),
+        "cost_usd": sum(r["cost_usd"] or 0 for r in rows),
+    }}
 
 
 @app.get("/export/csv", tags=["export"])

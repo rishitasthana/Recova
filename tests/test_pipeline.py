@@ -17,14 +17,13 @@ Tests the full process_failed_payment() orchestration end-to-end:
     - execution.execute raises → result.error, both upstream ids preserved
 
 All tests use the test_db fixture (isolated temp DB).
-Razorpay API calls in the retry execution branch are mocked offline.
+generic gateway API calls in the retry execution branch are mocked offline.
 """
 
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -43,7 +42,7 @@ def _insert_event(
 ) -> int:
     """Insert one payment_events row and return its id."""
     event_id = db_module.insert_payment_event({
-        "razorpay_event_id": f"evt_pipe_{unique_suffix}",
+        "event_id": f"evt_pipe_{unique_suffix}",
         "payment_id": f"pay_pipe_{unique_suffix}",
         "subscription_id": f"sub_pipe_{unique_suffix}",
         "customer_id": "cust_pipe_001",
@@ -61,16 +60,10 @@ def _insert_event(
     return event_id
 
 
-def _mock_razorpay():
-    """Return a mock Razorpay client that always succeeds on order.create."""
-    client = MagicMock()
-    client.order.create.return_value = {
-        "id": "order_pipe_mock",
-        "status": "created",
-        "amount": 99900,
-    }
-    return client
-
+def _mock_gateway():
+    """Return a seeded offline simulated gateway."""
+    from recova.gateway.simulated import SimulatedGateway
+    return SimulatedGateway(seed=17)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Happy path
@@ -90,7 +83,7 @@ class TestPipelineHappyPath:
 
         event_id = _insert_event(db_module, error_code="insufficient_funds", unique_suffix="allids")
 
-        with patch.object(execution, "_get_razorpay_client", return_value=_mock_razorpay()):
+        with patch.object(execution, "_get_simulated_gateway", return_value=_mock_gateway()):
             result = process_failed_payment(event_id)
 
         assert result.error is None, f"Unexpected pipeline error: {result.error}"
@@ -110,7 +103,7 @@ class TestPipelineHappyPath:
 
         event_id = _insert_event(db_module, error_code="card_blacklisted", unique_suffix="chain")
 
-        with patch.object(execution, "_get_razorpay_client", return_value=_mock_razorpay()):
+        with patch.object(execution, "_get_simulated_gateway", return_value=_mock_gateway()):
             result = process_failed_payment(event_id)
 
         assert result.error is None
@@ -141,7 +134,7 @@ class TestPipelineHappyPath:
 
         event_id = _insert_event(db_module, error_code="insufficient_funds", unique_suffix="soft_cls")
 
-        with patch.object(execution, "_get_razorpay_client", return_value=_mock_razorpay()):
+        with patch.object(execution, "_get_simulated_gateway", return_value=_mock_gateway()):
             result = process_failed_payment(event_id)
 
         cls_row = db_module.get_classification(result.classification_id)
@@ -193,14 +186,14 @@ class TestPipelineHappyPath:
 
     def test_pipeline_deduplicates_via_event_id(self, test_db):
         """
-        Inserting the same razorpay_event_id twice via insert_payment_event
+        Inserting the same event_id twice via insert_payment_event
         returns None on the second call. This ensures the idempotency guard
         works at the DB layer (pipeline is not called twice for same event).
         """
         import recova.db as db_module
 
         event_data = {
-            "razorpay_event_id": "evt_dedup_001",
+            "event_id": "evt_dedup_001",
             "payment_id": "pay_dedup_001",
             "subscription_id": "sub_dedup_001",
             "customer_id": "cust_dedup_001",
@@ -352,3 +345,8 @@ class TestPipelineErrorPropagation:
         dec_row = db_module.get_decision(result.decision_id)
         assert dec_row is not None
         assert dec_row["rule_triggered"] is not None
+
+
+def test_simulated_dataset_is_deterministic():
+    from scripts.generate_sim_data import generate_data
+    assert generate_data(20, 7) == generate_data(20, 7)

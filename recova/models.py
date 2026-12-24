@@ -15,10 +15,10 @@ from pydantic import BaseModel, Field
 # ─────────────────────────────────────────────────────────────────────────────
 
 class PaymentEventIn(BaseModel):
-    """Parsed fields extracted from a Razorpay webhook payload."""
-    razorpay_event_id: str
+    """Parsed fields extracted from a generic payment event."""
+    event_id: str
     payment_id: Optional[str] = None
-    subscription_id: Optional[str] = None
+    subscription_id: str
     customer_id: Optional[str] = None
     amount: Optional[int] = None          # paise
     currency: str = "INR"
@@ -42,7 +42,7 @@ class PaymentEventRecord(PaymentEventIn):
 # ─────────────────────────────────────────────────────────────────────────────
 
 ClassificationType = Literal["hard", "soft", "unknown"]
-LookupSource = Literal["confirmed_table", "fallback_table", "reason_substring", "default"]
+LookupSource = Literal["confirmed_table", "fallback_table", "reason_substring", "default", "llm", "llm_fallback"]
 
 class ClassificationRecord(BaseModel):
     id: int
@@ -114,7 +114,7 @@ class PipelineResult(BaseModel):
 # ─────────────────────────────────────────────────────────────────────────────
 
 class WebhookPayload(BaseModel):
-    """Minimal structure Razorpay sends for payment events."""
+    """Minimal generic event wrapper."""
     event: str
     payload: dict
 

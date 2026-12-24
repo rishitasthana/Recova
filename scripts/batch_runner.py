@@ -3,9 +3,9 @@ scripts/batch_runner.py — Run the full pipeline over 50-100 synthetic events.
 
 Injects synthetic payment.failed events directly into the DB (bypassing the
 webhook) so the pipeline can be validated quickly without a running server
-or live Razorpay calls (except for retry actions, which hit the test API).
+or live generic gateway calls (except for retry actions, which hit the test API).
 
-Each synthetic event gets a unique razorpay_event_id so the dedup constraint
+Each synthetic event gets a unique event_id so the dedup constraint
 never rejects them.
 
 HARD INVARIANT CHECK (correctness guarantee):
@@ -28,7 +28,6 @@ import logging
 import os
 import random
 import sys
-import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -197,7 +196,7 @@ def build_synthetic_event(profile: dict, subscription_id: str, age_days: float =
     event_id = f"evt_batch_{uuid.uuid4().hex[:16]}"
 
     return {
-        "razorpay_event_id": event_id,
+        "event_id": event_id,
         "payment_id": f"pay_batch_{uuid.uuid4().hex[:14]}",
         "subscription_id": subscription_id,
         "customer_id": f"cust_batch_{random.randint(1000, 9999)}",
@@ -227,14 +226,14 @@ def insert_synthetic_event_with_time(event_data: dict) -> int | None:
 
     sql = """
         INSERT OR IGNORE INTO payment_events
-            (razorpay_event_id, payment_id, subscription_id, customer_id,
+            (event_id, payment_id, subscription_id, customer_id,
              amount, currency, status, error_code, error_description,
              error_reason, error_source, error_step, raw_payload, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
     with db.get_connection() as conn:
         cur = conn.execute(sql, (
-            event_data.get("razorpay_event_id"),
+            event_data.get("event_id"),
             event_data.get("payment_id"),
             event_data.get("subscription_id"),
             event_data.get("customer_id"),
@@ -313,7 +312,7 @@ def compute_stopped_by_rule() -> dict[str, int]:
 
 def print_summary(results: dict) -> None:
     inv = results["invariant_check_passed"]
-    inv_str = "✅ PASSED" if inv else f"❌ FAILED ({results['invariant_violations']} violations)"
+    inv_str = "PASSED" if inv else f"FAILED ({results['invariant_violations']} violations)"
 
     print("\n" + "=" * 70)
     print("RECOVA BATCH RUNNER — RESULTS SUMMARY")
@@ -443,7 +442,7 @@ def main():
 
     if not invariant_passed:
         logger.error("")
-        logger.error("❌ INVARIANT VIOLATION: %d hard-decline events received retry actions!", violation_count)
+        logger.error("INVARIANT VIOLATION: %d hard-decline events received retry actions!", violation_count)
         logger.error("Violation details written to %s", BATCH_RESULTS_PATH)
         logger.error("This is a critical correctness bug — fix classifier.py or decision_engine.py before demo.")
         sys.exit(1)

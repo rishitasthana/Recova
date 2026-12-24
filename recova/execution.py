@@ -5,7 +5,7 @@ Takes a decision_id, performs the appropriate action, and writes the result
 to actions_log. Every branch writes something to the log — there are no
 silent no-ops.
 
-retry_now / retry_scheduled: calls Razorpay API to create a new payment order.
+retry_now / retry_scheduled: runs through an offline simulated gateway.
 send_reminder:               builds a realistic mock email payload and logs it.
 escalate_promise_to_pay:     builds a mock escalation ticket and logs it.
 stop:                        logs the stop reason, no API calls.
@@ -17,21 +17,17 @@ import os
 from datetime import datetime, timezone
 from typing import Optional
 
-import razorpay
+from recova.gateway.simulated import PaymentContext, SimulatedGateway
 
 from recova import db
 
 logger = logging.getLogger(__name__)
 
-RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "")
-RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "")
-
-# Receipt prefix for Razorpay orders created by ReCova
-RECEIPT_PREFIX = "recova_retry"
+_gateway = SimulatedGateway(seed=0)
 
 
-def _get_razorpay_client() -> razorpay.Client:
-    return razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
+def _get_simulated_gateway() -> SimulatedGateway:
+    return _gateway
 
 
 def execute(decision_id: int) -> Optional[int]:
@@ -77,63 +73,36 @@ def execute(decision_id: int) -> Optional[int]:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _execute_retry(decision_id: int, decision: dict, event: dict) -> int:
-    """
-    Attempt to re-charge by creating a new Razorpay order for the same amount
-    and linking it back to the subscription.
-
-    In Razorpay test mode a new order is the closest equivalent to re-charging
-    a subscription payment — the subscription's own /charge endpoint is only
-    available in production flows. The order is created with the same amount,
-    currency, and a receipt that encodes the retry context.
-    """
-    amount = event["amount"]
-    currency = event.get("currency", "INR")
-    subscription_id = event.get("subscription_id", "")
-    payment_id = event.get("payment_id", "")
-    decision_type = decision["decision"]
-
-    receipt = f"{RECEIPT_PREFIX}_{decision_id}_{int(datetime.now(timezone.utc).timestamp())}"
-
-    order_payload = {
-        "amount": amount,
-        "currency": currency,
-        "receipt": receipt,
-        "notes": {
-            "recova_decision_id": str(decision_id),
-            "recova_original_payment_id": payment_id,
-            "recova_subscription_id": subscription_id,
-            "recova_action": decision_type,
-        },
-    }
-
-    try:
-        client = _get_razorpay_client()
-        order = client.order.create(data=order_payload)
-        outcome = "success"
-        outcome_detail = json.dumps({
-            "razorpay_order_id": order.get("id"),
-            "status": order.get("status"),
-            "amount": order.get("amount"),
-        })
-        logger.info(
-            "[execution] %s succeeded — order %s for %d %s",
-            decision_type, order.get("id"), amount, currency,
-        )
-    except Exception as exc:
-        outcome = "api_error"
-        outcome_detail = str(exc)
-        logger.warning(
-            "[execution] %s API error for decision %d: %s",
-            decision_type, decision_id, exc,
-        )
-
+    """Run a deterministic offline retry through the simulated gateway."""
+    context = PaymentContext(
+        decline_subtype=(event.get("error_code") or "unknown").lower(),
+        amount=event.get("amount") or 0,
+        retry_count=db.get_retry_count(event.get("subscription_id") or ""),
+        day_of_month=datetime.now(timezone.utc).day,
+        customer_segment=_customer_segment(event.get("customer_id")),
+    )
+    if decision.get("retry_at"):
+        try:
+            retry_at = datetime.fromisoformat(decision["retry_at"])
+            context = PaymentContext(**{**context.__dict__,
+                                        "retry_delay_days": max(0, (retry_at - datetime.now(timezone.utc)).days)})
+        except (TypeError, ValueError):
+            pass
+    result = _get_simulated_gateway().retry_payment(event.get("payment_id") or str(event["id"]), context)
+    outcome = "success" if result["recovered"] else "failure"
     return db.insert_action_log({
-        "decision_id": decision_id,
-        "action_type": decision_type,
-        "payload": json.dumps(order_payload),
-        "outcome": outcome,
-        "outcome_detail": outcome_detail,
+        "decision_id": decision_id, "action_type": decision["decision"],
+        "payload": json.dumps(result), "outcome": outcome,
+        "outcome_detail": "Offline simulated gateway result",
     })
+
+
+def _customer_segment(customer_id: str | None) -> str:
+    if not customer_id:
+        return "standard"
+    with db.get_connection() as conn:
+        row = conn.execute("SELECT segment FROM sim_customers WHERE customer_id = ?", (customer_id,)).fetchone()
+    return row["segment"] if row else "standard"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -190,6 +159,22 @@ This is an automated message from ReCova — AI Revenue Recovery.
             "rule_triggered": decision["rule_triggered"],
         },
     }
+
+    if os.getenv("DECISION_MODE", "rules").lower() in {"llm", "hybrid"}:
+        try:
+            from recova.llm.providers import provider_from_env
+            from recova.messages import generate_message
+
+            provider = provider_from_env()
+            segment = _customer_segment(event.get("customer_id"))
+            payload["dunning_messages"] = {
+                channel: generate_message(provider, channel, first_name="there", segment=segment,
+                                          amount_text=f"subscription payment {amount_inr:.2f}",
+                                          event_id=event["id"]).model_dump()
+                for channel in ("email", "sms", "crm_ticket")
+            }
+        except Exception as exc:
+            logger.warning("[execution] Message generator failed; existing template retained: %s", exc)
 
     logger.info(
         "[execution] send_reminder logged for decision %d (customer %s)",

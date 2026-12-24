@@ -1,86 +1,39 @@
-# ReCova — Makefile
-# One-command shortcuts for the most common dev and demo workflows.
-#
-# Fastest path to see the full pipeline work end-to-end:
-#   make setup && make discover && make seed && make batch && make dashboard
-#
-# Note: discover and seed require live Razorpay test credentials in .env.
-# Run 'make setup' first and fill in .env before calling those targets.
-
-.PHONY: setup discover seed simulate batch dashboard api test coverage clean
-
-# ─────────────────────────────────────────────────────────────────────────────
-# setup — install dependencies and create .env from the example template
-# ─────────────────────────────────────────────────────────────────────────────
+PYTHON ?= python
+comma := ,
+DEFAULT_EVAL_SYSTEMS := rules_original$(comma)rules_guarded$(comma)llm_only$(comma)hybrid_no_policy$(comma)hybrid_no_probability$(comma)hybrid
+DEFAULT_REAL_SYSTEMS := llm_only$(comma)hybrid_no_policy$(comma)hybrid_no_probability$(comma)hybrid
+DEFAULT_SWEEP_SYSTEMS := rules_original$(comma)rules_guarded$(comma)hybrid
+.PHONY: setup gen-data train eval diagnose eval-estimate eval-mock eval-real eval-sweep batch api dashboard test clean index llm-smoke
 setup:
-	pip install -r requirements.txt
-	cp -n .env.example .env || true
-	@echo ""
-	@echo "✅  Dependencies installed."
-	@echo "👉  Next: edit .env with your Razorpay test credentials,"
-	@echo "    then run: make discover"
-
-# ─────────────────────────────────────────────────────────────────────────────
-# discover — probe the live Razorpay test API and write data/discovered_codes.json
-# (Step 0 — must run before anything else that uses the classifier)
-# ─────────────────────────────────────────────────────────────────────────────
-discover:
-	python scripts/discover_decline_codes.py
-
-# ─────────────────────────────────────────────────────────────────────────────
-# seed — create test customers, plans, and subscriptions in Razorpay test mode
-# ─────────────────────────────────────────────────────────────────────────────
-seed:
-	python scripts/seed_razorpay.py
-
-# ─────────────────────────────────────────────────────────────────────────────
-# simulate — trigger batched test-card payments via the Razorpay test API
-# (requires a running 'make api' server in another terminal)
-# ─────────────────────────────────────────────────────────────────────────────
-simulate:
-	python scripts/simulate_payments.py
-
-# ─────────────────────────────────────────────────────────────────────────────
-# batch — run 75 synthetic events through the full pipeline without a live server
-# writes data/batch_results.json (read by the dashboard Batch Runner panel)
-# ─────────────────────────────────────────────────────────────────────────────
+	$(PYTHON) -m pip install -r requirements.txt
+gen-data:
+	$(PYTHON) scripts/generate_sim_data.py --n 2000 --seed 42
+train:
+	$(PYTHON) scripts/generate_history.py --n 20000 --seed 50000
+	$(PYTHON) scripts/train_recovery_model.py --data data/recovery_history_seed_50000_n_20000.csv --seed 50000
+eval: eval-mock
+diagnose:
+	$(PYTHON) -m eval.diagnose_violations --n $(or $(N),500) --seeds $(or $(SEEDS),90001 90002 90003)
+eval-estimate:
+	$(PYTHON) -m eval.run_eval --estimate --n $(or $(N),2000) --systems $(or $(SYSTEMS),$(DEFAULT_EVAL_SYSTEMS)) --seeds $(or $(SEEDS),90001 90002 90003)
+eval-mock:
+	LLM_PROVIDER=mock MOCK_LLM_MODE=cooperative-with-tools $(PYTHON) -m eval.run_eval --n $(or $(N),2000) --systems $(or $(SYSTEMS),$(DEFAULT_EVAL_SYSTEMS)) --seeds $(or $(SEEDS),90001 90002 90003) $(if $(MAX_CASES),--max-cases $(MAX_CASES),) $(if $(MAX_COST_USD),--max-cost-usd $(MAX_COST_USD),) --robustness
+eval-real:
+	$(PYTHON) -m eval.run_eval --real --n $(or $(N),250) --systems $(or $(SYSTEMS),$(DEFAULT_REAL_SYSTEMS)) --seeds $(or $(SEEDS),90001 90002 90003) $(if $(MAX_CASES),--max-cases $(MAX_CASES),) --max-cost-usd $(or $(MAX_COST_USD),10)
+eval-sweep:
+	LLM_PROVIDER=mock MOCK_LLM_MODE=cooperative-with-tools $(PYTHON) -m eval.sweep_eval --n $(or $(N),500) --systems $(or $(SYSTEMS),$(DEFAULT_SWEEP_SYSTEMS)) --seeds $(or $(SEEDS),90001 90002 90003)
 batch:
-	python scripts/batch_runner.py
-
-# ─────────────────────────────────────────────────────────────────────────────
-# dashboard — open the Streamlit recovery dashboard
-# ─────────────────────────────────────────────────────────────────────────────
-dashboard:
-	streamlit run dashboard/app.py
-
-# ─────────────────────────────────────────────────────────────────────────────
-# api — start the FastAPI webhook receiver with hot-reload
-# ─────────────────────────────────────────────────────────────────────────────
+	$(PYTHON) scripts/batch_runner.py
 api:
-	uvicorn api.main:app --reload
-
-# ─────────────────────────────────────────────────────────────────────────────
-# test — run the full pytest suite with verbose output
-# ─────────────────────────────────────────────────────────────────────────────
+	$(PYTHON) -m uvicorn api.main:app --reload
+dashboard:
+	$(PYTHON) -m streamlit run dashboard/app.py
 test:
-	pytest tests/ -v
-
-# ─────────────────────────────────────────────────────────────────────────────
-# coverage — run pytest with line-coverage report across all source modules
-# Shows which lines in recova/ and api/ are not yet tested
-# ─────────────────────────────────────────────────────────────────────────────
-coverage:
-	pytest tests/ --cov=recova --cov=api --cov-report=term-missing --cov-report=html:data/htmlcov -q
-	@echo ""
-	@echo "📊  HTML report written to data/htmlcov/index.html"
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# clean — remove the local DB and batch results
-# Safe to run before a fresh demo. Re-run 'make seed' and 'make batch' after.
-# ─────────────────────────────────────────────────────────────────────────────
+	$(PYTHON) -m pytest -q
+index:
+	$(PYTHON) scripts/build_policy_index.py
+llm-smoke:
+	$(PYTHON) scripts/llm_smoke_test.py
 clean:
-	rm -f data/recova.db
-	rm -f data/batch_results.json
-	@echo "Removed data/recova.db and data/batch_results.json."
-	@echo "Re-run 'make seed' and 'make batch' to regenerate."
+	$(PYTHON) -c "from pathlib import Path; Path('data/recova.db').unlink(missing_ok=True)"
+

@@ -3,10 +3,10 @@ recova/classifier.py — Classification layer.
 
 Classifies a failed payment as 'hard' or 'soft' decline using a two-tier
 lookup table:
-  1. confirmed_table  — codes confirmed by running discover_decline_codes.py
-                        against the live Razorpay test API.
+  1. confirmed_table  — codes confirmed by running the legacy discovery script
+                        against the live generic gateway test API.
   2. fallback_table   — industry-standard codes NOT yet confirmed against
-                        live test mode. Marked clearly; treat with less trust.
+                        live offline simulator. Marked clearly; treat with less trust.
 
 Confidence levels:
   1.0  — code found in confirmed_table
@@ -24,22 +24,24 @@ import logging
 from typing import Optional
 
 from recova import db
+from pydantic import BaseModel, Field
+from typing import Literal
 
 logger = logging.getLogger(__name__)
 
-DISCOVERED_CODES_PATH = os.getenv("DISCOVERED_CODES_PATH", "data/discovered_codes.json")
+DECLINE_CODES_PATH = os.getenv("DECLINE_CODES_PATH", "data/decline_codes.json")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# CONFIRMED codes — populated at runtime from data/discovered_codes.json
-# (output of scripts/discover_decline_codes.py).
-# Keys are Razorpay error_code values; values are 'hard' or 'soft'.
+# CONFIRMED codes — populated at runtime from the retired discovery file
+# (output of scripts/the legacy discovery script).
+# Keys are generic gateway error_code values; values are 'hard' or 'soft'.
 # ─────────────────────────────────────────────────────────────────────────────
 _CONFIRMED_HARD: set[str] = set()
 _CONFIRMED_SOFT: set[str] = set()
 
 # ─────────────────────────────────────────────────────────────────────────────
-# FALLBACK codes — not confirmed against live test mode.
-# Drawn from Razorpay docs + standard card network decline reason codes.
+# FALLBACK codes — not confirmed against live offline simulator.
+# Drawn from generic gateway docs + standard card network decline reason codes.
 # Used only when the confirmed table doesn't match.
 # ─────────────────────────────────────────────────────────────────────────────
 FALLBACK_HARD_CODES: set[str] = {
@@ -61,7 +63,7 @@ FALLBACK_HARD_CODES: set[str] = {
     "pickup_card",
     # card_velocity_exceeded — fraud velocity limit; treat as hard
     "card_velocity_exceeded",
-    # BAD_REQUEST_ERROR from Razorpay when card details are simply wrong
+    # BAD_REQUEST_ERROR from generic gateway when card details are simply wrong
     "BAD_REQUEST_ERROR",
 }
 
@@ -80,9 +82,9 @@ FALLBACK_SOFT_CODES: set[str] = {
     "network_error",
     # transaction_not_permitted — sometimes issuer policy, sometimes transient
     "transaction_not_permitted",
-    # GATEWAY_ERROR from Razorpay — gateway-side transient error
+    # GATEWAY_ERROR from generic gateway — gateway-side transient error
     "GATEWAY_ERROR",
-    # SERVER_ERROR from Razorpay — Razorpay internal transient error
+    # SERVER_ERROR from generic gateway — generic gateway internal transient error
     "SERVER_ERROR",
 }
 
@@ -107,22 +109,22 @@ PERMANENTLY_UNRECOVERABLE_CODES: set[str] = {
 
 
 def _load_confirmed_codes() -> None:
-    """Load confirmed decline codes from discover_decline_codes.py output."""
+    """Load confirmed decline codes from the legacy discovery script output."""
     global _CONFIRMED_HARD, _CONFIRMED_SOFT
-    if not os.path.exists(DISCOVERED_CODES_PATH):
+    if not os.path.exists(DECLINE_CODES_PATH):
         logger.warning(
             "[classifier] %s not found — using fallback table only. "
-            "Run scripts/discover_decline_codes.py first.",
-            DISCOVERED_CODES_PATH,
+            "Run scripts/the legacy discovery script first.",
+            DECLINE_CODES_PATH,
         )
         return
 
-    with open(DISCOVERED_CODES_PATH, "r") as f:
+    with open(DECLINE_CODES_PATH, "r", encoding="utf-8") as f:
         data = json.load(f)
 
-    confirmed = data.get("confirmed_codes", {})
-    _CONFIRMED_HARD = set(confirmed.get("hard", []))
-    _CONFIRMED_SOFT = set(confirmed.get("soft", []))
+    codes = data.get("codes", {})
+    _CONFIRMED_HARD = {k for k, v in codes.items() if v.get("class") == "hard"}
+    _CONFIRMED_SOFT = {k for k, v in codes.items() if v.get("class") == "soft"}
     logger.info(
         "[classifier] Loaded confirmed codes: %d hard, %d soft",
         len(_CONFIRMED_HARD), len(_CONFIRMED_SOFT),
@@ -153,6 +155,35 @@ def classify(event_id: int) -> Optional[int]:
     error_reason: Optional[str] = (event["error_reason"] or "").lower()
 
     classification, confidence, reason, lookup_source = _lookup(error_code, error_reason)
+    mode = os.getenv("DECISION_MODE", "rules").lower()
+    if lookup_source == "default" and mode in {"llm", "hybrid"}:
+        try:
+            from recova.llm.providers import provider_from_env
+
+            class DeclineOutput(BaseModel):
+                classification: Literal["hard", "soft"]
+                subtype: str
+                confidence: float = Field(ge=0, le=1)
+                rationale: str
+
+            provider = provider_from_env()
+            completion = provider.complete_json(
+                "Classify the payment decline as hard or soft. Never infer permanent-stop status.",
+                [{"role": "user", "content": json.dumps({"code": error_code,
+                                                              "message": event["error_description"] or event["error_reason"]})}],
+                DeclineOutput, purpose="decline_classifier", event_id=event_id,
+            )
+            proposed = completion.value
+            if proposed.classification in {"hard", "soft"} and proposed.confidence >= float(os.getenv("LLM_CONFIDENCE_MIN", "0.7")):
+                classification, confidence = proposed.classification, proposed.confidence
+                reason, lookup_source = f"{proposed.subtype}: {proposed.rationale}", "llm"
+            else:
+                classification, confidence, lookup_source = "soft", proposed.confidence, "llm_fallback"
+                reason = "LLM confidence below threshold; defaulted to soft"
+        except Exception as exc:
+            logger.warning("[classifier] LLM tier unavailable: %s", exc)
+            classification, confidence, lookup_source = "soft", 0.5, "llm_fallback"
+            reason = "LLM output invalid or unavailable; defaulted to soft"
 
     row_id = db.insert_classification({
         "payment_event_id": event_id,
@@ -198,11 +229,11 @@ def _lookup(
                     "confirmed_table")
         if error_code in FALLBACK_HARD_CODES:
             return ("hard", 0.7,
-                    f"error_code '{error_code}' found in fallback hard-decline table (not confirmed against live test mode)",
+                    f"error_code '{error_code}' found in fallback hard-decline table (not confirmed against live offline simulator)",
                     "fallback_table")
         if error_code in FALLBACK_SOFT_CODES:
             return ("soft", 0.7,
-                    f"error_code '{error_code}' found in fallback soft-decline table (not confirmed against live test mode)",
+                    f"error_code '{error_code}' found in fallback soft-decline table (not confirmed against live offline simulator)",
                     "fallback_table")
 
     # Substring match on error_reason
@@ -225,5 +256,5 @@ def _lookup(
 
 
 def reload_confirmed_codes() -> None:
-    """Re-read discovered_codes.json (useful after running Step 0 mid-session)."""
+    """Re-read retired discovery output (useful after running Step 0 mid-session)."""
     _load_confirmed_codes()

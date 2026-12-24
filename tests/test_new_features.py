@@ -8,7 +8,7 @@ tests/test_new_features.py — Integration and unit tests for new ReCova feature
   - payment.captured webhook recovery resolution
 """
 
-import json
+from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
@@ -25,7 +25,7 @@ def client(test_db):
 def test_record_recovery_by_event_id(test_db):
     """Test marking an action as recovered by event_id."""
     event_id = db.insert_payment_event({
-        "razorpay_event_id": "evt_rec_test_1",
+        "event_id": "evt_rec_test_1",
         "payment_id": "pay_rec_test_1",
         "subscription_id": "sub_rec_test_1",
         "amount": 99900,
@@ -171,7 +171,8 @@ def test_webhook_payment_captured_settlement(client):
             }
         }
     }
-    resp = client.post("/webhook", json=payload)
+    with patch("api.main.WEBHOOK_SECRET", ""):
+        resp = client.post("/webhook", json=payload)
     assert resp.status_code == 200
     assert resp.json()["status"] == "recorded"
     assert resp.json()["recovered_action_id"] is not None

@@ -72,7 +72,7 @@ def sample_payment_event(test_db):
     import recova.db as db_module
 
     event_id = db_module.insert_payment_event({
-        "razorpay_event_id": "evt_conftest_001",
+        "event_id": "evt_conftest_001",
         "payment_id": "pay_conftest_001",
         "subscription_id": "sub_conftest_001",
         "customer_id": "cust_conftest_001",
@@ -87,3 +87,9 @@ def sample_payment_event(test_db):
         "raw_payload": "{}",
     })
     return event_id
+
+
+@pytest.fixture(autouse=True)
+def isolated_llm_cache(tmp_path, monkeypatch):
+    """Keep generated provider cache state inside each test's temporary directory."""
+    monkeypatch.setenv("LLM_CACHE_DIR", str(tmp_path / "llm_cache"))

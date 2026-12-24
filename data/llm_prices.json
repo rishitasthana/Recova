@@ -1,0 +1,11 @@
+{
+  "openai-compatible": {},
+  "anthropic": {},
+  "mock-not-a-real-llm": {},
+  "mock": {
+    "mock-deterministic": {
+      "input_per_million": 0,
+      "output_per_million": 0
+    }
+  }
+}

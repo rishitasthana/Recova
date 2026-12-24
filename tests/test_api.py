@@ -40,7 +40,7 @@ import hmac as _hmac
 import json
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -76,7 +76,7 @@ TEST_WEBHOOK_SECRET = "recova_test_secret_xyz"
 
 
 def _make_failed_payload(unique_suffix: str = "001") -> dict:
-    """Return a realistic payment.failed Razorpay webhook payload."""
+    """Return a realistic payment.failed generic gateway webhook payload."""
     return {
         "event": "payment.failed",
         "payload": {
@@ -100,7 +100,7 @@ def _make_failed_payload(unique_suffix: str = "001") -> dict:
 
 
 def _make_captured_payload(unique_suffix: str = "001") -> dict:
-    """Return a realistic payment.captured Razorpay webhook payload."""
+    """Return a realistic payment.captured generic gateway webhook payload."""
     return {
         "event": "payment.captured",
         "payload": {
@@ -119,7 +119,7 @@ def _make_captured_payload(unique_suffix: str = "001") -> dict:
 
 
 def _sign(body: bytes, secret: str) -> str:
-    """Compute HMAC-SHA256 signature exactly as Razorpay does."""
+    """Compute HMAC-SHA256 signature exactly as generic gateway does."""
     return _hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
 
 
@@ -128,21 +128,16 @@ def _post_webhook(client, payload: dict, secret: str = "", sign: bool = False) -
     body = json.dumps(payload).encode()
     headers = {"Content-Type": "application/json"}
     if sign:
-        headers["X-Razorpay-Signature"] = _sign(body, secret)
+        headers["X-Webhook-Signature"] = _sign(body, secret)
     elif secret == "":
-        headers["X-Razorpay-Signature"] = ""
+        headers["X-Webhook-Signature"] = ""
     return client.post("/webhook", content=body, headers=headers)
 
 
-def _mock_razorpay():
-    mock_client = MagicMock()
-    mock_client.order.create.return_value = {
-        "id": "order_api_mock",
-        "status": "created",
-        "amount": 99900,
-    }
-    return mock_client
-
+def _mock_gateway():
+    """Return a seeded offline simulated gateway."""
+    from recova.gateway.simulated import SimulatedGateway
+    return SimulatedGateway(seed=17)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # GET /health
@@ -179,13 +174,13 @@ class TestWebhookSignatureValidation:
         body = json.dumps(payload).encode()
 
         with patch("api.main.WEBHOOK_SECRET", TEST_WEBHOOK_SECRET), \
-             patch.object(execution, "_get_razorpay_client", return_value=_mock_razorpay()):
+             patch.object(execution, "_get_simulated_gateway", return_value=_mock_gateway()):
             resp = client.post(
                 "/webhook",
                 content=body,
                 headers={
                     "Content-Type": "application/json",
-                    "X-Razorpay-Signature": _sign(body, TEST_WEBHOOK_SECRET),
+                    "X-Webhook-Signature": _sign(body, TEST_WEBHOOK_SECRET),
                 },
             )
 
@@ -202,7 +197,7 @@ class TestWebhookSignatureValidation:
                 content=body,
                 headers={
                     "Content-Type": "application/json",
-                    "X-Razorpay-Signature": "completely_wrong_signature",
+                    "X-Webhook-Signature": "completely_wrong_signature",
                 },
             )
 
@@ -224,7 +219,7 @@ class TestWebhookSignatureValidation:
                 content=json.dumps(payload_tampered).encode(),
                 headers={
                     "Content-Type": "application/json",
-                    "X-Razorpay-Signature": sig,
+                    "X-Webhook-Signature": sig,
                 },
             )
 
@@ -239,7 +234,7 @@ class TestWebhookSignatureValidation:
         payload = _make_failed_payload("nosecret")
 
         with patch("api.main.WEBHOOK_SECRET", ""), \
-             patch.object(execution, "_get_razorpay_client", return_value=_mock_razorpay()):
+             patch.object(execution, "_get_simulated_gateway", return_value=_mock_gateway()):
             resp = _post_webhook(client, payload, secret="", sign=False)
 
         assert resp.status_code == 200
@@ -257,7 +252,7 @@ class TestWebhookPaymentFailed:
         payload = _make_failed_payload("fail_01")
 
         with patch("api.main.WEBHOOK_SECRET", ""), \
-             patch.object(execution, "_get_razorpay_client", return_value=_mock_razorpay()):
+             patch.object(execution, "_get_simulated_gateway", return_value=_mock_gateway()):
             resp = _post_webhook(client, payload)
 
         assert resp.status_code == 200
@@ -274,7 +269,7 @@ class TestWebhookPaymentFailed:
         payload = _make_failed_payload("fail_02")
 
         with patch("api.main.WEBHOOK_SECRET", ""), \
-             patch.object(execution, "_get_razorpay_client", return_value=_mock_razorpay()):
+             patch.object(execution, "_get_simulated_gateway", return_value=_mock_gateway()):
             resp = _post_webhook(client, payload)
 
         data = resp.json()
@@ -282,15 +277,15 @@ class TestWebhookPaymentFailed:
 
     def test_duplicate_event_returns_duplicate_status(self, client):
         """
-        The same razorpay_event_id delivered twice must return
+        The same event_id delivered twice must return
         {"status": "duplicate", "skipped": True} on the second delivery.
-        Razorpay can redeliver webhooks; idempotency is a correctness requirement.
+        generic gateway can redeliver webhooks; idempotency is a correctness requirement.
         """
         import recova.execution as execution
         payload = _make_failed_payload("dup_01")
 
         with patch("api.main.WEBHOOK_SECRET", ""), \
-             patch.object(execution, "_get_razorpay_client", return_value=_mock_razorpay()):
+             patch.object(execution, "_get_simulated_gateway", return_value=_mock_gateway()):
             # First delivery
             r1 = _post_webhook(client, payload)
             # Second delivery (same payload, same event id)
@@ -307,10 +302,9 @@ class TestWebhookPaymentFailed:
     def test_pipeline_error_still_returns_200(self, client):
         """
         If the pipeline errors (e.g. classify fails), the endpoint must still
-        return 200 so Razorpay does not keep retrying the webhook.
+        return 200 so generic gateway does not keep retrying the webhook.
         The pipeline_error field in the response carries the error detail.
         """
-        import recova.execution as execution
         from recova import classifier
 
         payload = _make_failed_payload("pipe_err")
@@ -385,25 +379,12 @@ class TestWebhookEdgeCases:
 
         assert resp.status_code == 400
 
-    def test_missing_payment_entity_is_handled(self, client):
-        """
-        A payment.failed with missing nested payment entity must not crash
-        the endpoint — it should return 200 even if data is sparse.
-        """
-        import recova.execution as execution
-        payload = {
-            "event": "payment.failed",
-            "payload": {
-                "id": "evt_sparse_001",
-                "payment": {},   # no 'entity' key
-            },
-        }
-
-        with patch("api.main.WEBHOOK_SECRET", ""), \
-             patch.object(execution, "_get_razorpay_client", return_value=_mock_razorpay()):
-            resp = _post_webhook(client, payload)
-
-        assert resp.status_code == 200
+    def test_event_without_subscription_is_rejected(self, client):
+        payload = _make_failed_payload("missing-sub")
+        del payload["payload"]["payment"]["entity"]["subscription_id"]
+        response = _post_webhook(client, payload)
+        assert response.status_code == 422
+        assert response.json()["detail"] == "subscription_id is required"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -424,7 +405,7 @@ class TestEventsEndpoint:
         payload = _make_failed_payload("evt_list")
 
         with patch("api.main.WEBHOOK_SECRET", ""), \
-             patch.object(execution, "_get_razorpay_client", return_value=_mock_razorpay()):
+             patch.object(execution, "_get_simulated_gateway", return_value=_mock_gateway()):
             _post_webhook(client, payload)
 
         resp = client.get("/events")
@@ -440,7 +421,7 @@ class TestEventsEndpoint:
         for i in range(6):
             payload = _make_failed_payload(f"lim_{i:02d}")
             with patch("api.main.WEBHOOK_SECRET", ""), \
-                 patch.object(execution, "_get_razorpay_client", return_value=_mock_razorpay()):
+                 patch.object(execution, "_get_simulated_gateway", return_value=_mock_gateway()):
                 _post_webhook(client, payload)
 
         resp = client.get("/events?limit=5")
@@ -485,10 +466,37 @@ class TestMetricsEndpoint:
         payload = _make_failed_payload("metrics_01")
 
         with patch("api.main.WEBHOOK_SECRET", ""), \
-             patch.object(execution, "_get_razorpay_client", return_value=_mock_razorpay()):
+             patch.object(execution, "_get_simulated_gateway", return_value=_mock_gateway()):
             _post_webhook(client, payload)
 
         resp = client.get("/metrics")
         data = resp.json()
         assert data["total_events"] >= 1
         assert data["revenue_at_risk_paise"] > 0
+
+
+class TestTraceAndUsageEndpoints:
+    def test_decision_trace_returns_audit_shape(self, client):
+        response = client.post("/simulate", json={"event_id": "trace-event", "subscription_id": "trace-sub"})
+        assert response.status_code == 200
+        decision_id = response.json()["decision"]["id"]
+        trace = client.get(f"/decisions/{decision_id}/trace")
+        assert trace.status_code == 200
+        body = trace.json()
+        assert body["decision_id"] == decision_id
+        assert {"rule_decision", "llm_decision", "final_decision", "decision_source", "agent_trace", "llm_calls", "guard", "citations"} <= body.keys()
+        assert "violations" in body["guard"] and "repairs" in body["guard"]
+
+    def test_decision_trace_returns_404_for_unknown_id(self, client):
+        response = client.get("/decisions/999999/trace")
+        assert response.status_code == 404
+
+    def test_llm_usage_groups_and_totals(self, client):
+        from recova import db
+        db.log_llm_call({"purpose": "advisor", "provider": "mock", "model": "test", "prompt_hash": "abc", "tokens_in": 11, "tokens_out": 7, "latency_ms": 9, "cost_usd": 0.01, "validated": True})
+        response = client.get("/llm/usage")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["totals"]["calls"] == 1
+        assert body["totals"]["tokens_in"] == 11
+        assert body["groups"][0]["purpose"] == "advisor"

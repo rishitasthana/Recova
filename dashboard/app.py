@@ -2,17 +2,16 @@
 dashboard/app.py — ReCova Streamlit Dashboard
 
 Live interactive view of the payment recovery pipeline:
-  - Tab 1: 📊 Overview & Live Feed (KPIs, Plotly charts, audit table, batch summary)
-  - Tab 2: 🧪 Interactive Sandbox (Test custom payment failure, watch pipeline live, simulate recovery)
-  - Tab 3: 📧 Dunning & Notification Center (HTML email, SMS/WhatsApp & CRM escalation ticket previews)
-  - Tab 4: 📜 Rules Explorer & Policy Matrix (Deterministic rules, precedence, trigger metrics)
-  - Tab 5: 💾 Export & Audit Center (One-click CSV & JSON downloads)
+  - Tab 1: Overview & Live Feed (KPIs, Plotly charts, audit table, batch summary)
+  - Tab 2: Interactive Sandbox (Test custom payment failure, watch pipeline live, simulate recovery)
+  - Tab 3: Dunning & Notification Center (HTML email, SMS/WhatsApp & CRM escalation ticket previews)
+  - Tab 4: Rules Explorer & Policy Matrix (Deterministic rules, precedence, trigger metrics)
+  - Tab 5: Export & Audit Center (One-click CSV & JSON downloads)
 
 USAGE:
   streamlit run dashboard/app.py
 """
 
-import csv
 import io
 import json
 import os
@@ -37,18 +36,17 @@ from recova.decision_engine import (
     LOW_RISK_RETRY_THRESHOLD_PAISE,
     MAX_RETRIES,
     NO_CONTACT_AFTER_DAYS,
-    PERMANENTLY_UNRECOVERABLE_CODES,
     RETRY_BACKOFF_HOURS,
-    RULES,
 )
 from recova.pipeline import process_failed_payment
+from recova.rag import search_policy
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Page config
 # ─────────────────────────────────────────────────────────────────────────────
 st.set_page_config(
     page_title="ReCova — AI Revenue Recovery Agent",
-    page_icon="💰",
+    page_icon=None,
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -247,31 +245,31 @@ CLASSIFICATION_COLORS = {
 # Sidebar
 # ─────────────────────────────────────────────────────────────────────────────
 with st.sidebar:
-    st.markdown("### 💰 ReCova Control Panel")
-    if st.button("🔄 Refresh Data", use_container_width=True, type="primary"):
+    st.markdown("### ReCova Control Panel")
+    if st.button("Refresh Data", use_container_width=True, type="primary"):
         st.cache_data.clear()
         st.rerun()
 
     st.markdown("---")
-    st.markdown("#### ⚡ System Status")
-    st.success("✅ Decision Engine: Online")
-    st.success("✅ Invariant Monitor: Enforcing")
-    st.info("📡 API: http://127.0.0.1:8000")
+    st.markdown("#### System Status")
+    st.success("Decision Engine: Online")
+    st.success("Invariant Monitor: Enforcing")
+    st.info("API: http://127.0.0.1:8000")
 
     st.markdown("---")
-    st.markdown("#### 🏷️ Legend")
+    st.markdown("#### Legend")
     st.markdown("""
-- **🔴 Hard**: Permanent card failure (unusable)
-- **🔵 Soft**: Transient failure (retriable)
-- **⚡ retry_now**: Immediate retry for small-ticket (≤ ₹500)
-- **⏰ retry_scheduled**: Backoff retry (1h, 24h, 72h)
-- **📧 send_reminder**: Customer action needed
-- **👥 escalate**: Human concierge / promise-to-pay
-- **⛔ stop**: Recovery abandoned (policy/risk)
+- **Hard**: Permanent card failure (unusable)
+- **Soft**: Transient failure (retriable)
+- **retry_now**: Immediate retry for small-ticket (≤ ₹500)
+- **retry_scheduled**: Backoff retry (1h, 24h, 72h)
+- **send_reminder**: Customer action needed
+- **escalate**: Human concierge / promise-to-pay
+- **stop**: Recovery abandoned (policy/risk)
 """)
 
     st.markdown("---")
-    st.caption("Razorpay Buildathon · Revenue Recovery Track")
+    st.caption("generic gateway Buildathon · Revenue Recovery Track")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -279,9 +277,9 @@ with st.sidebar:
 # ─────────────────────────────────────────────────────────────────────────────
 st.markdown("""
 <div class="header-container">
-    <div class="header-title">💰 ReCova</div>
+    <div class="header-title">ReCova</div>
     <div class="header-sub">
-        AI Autonomous Revenue Recovery Agent &nbsp;·&nbsp; Razorpay Test Mode &nbsp;·&nbsp;
+        AI Autonomous Revenue Recovery Agent &nbsp;·&nbsp; Offline Simulator &nbsp;·&nbsp;
         Deterministic Rules &nbsp;·&nbsp; 100% Traceable Audit Trail &nbsp;·&nbsp; Zero LLM Hallucination
     </div>
 </div>
@@ -290,12 +288,15 @@ st.markdown("""
 # ─────────────────────────────────────────────────────────────────────────────
 # Tabs
 # ─────────────────────────────────────────────────────────────────────────────
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
-    "📊 Overview & Live Feed",
-    "🧪 Interactive Sandbox",
-    "📧 Dunning & Notification Center",
-    "📜 Rules Explorer & Policy Matrix",
-    "💾 Export & Compliance Center",
+tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
+    "Overview & Live Feed",
+    "Interactive Sandbox",
+    "Dunning & Notification Center",
+    "Rules Explorer & Policy Matrix",
+    "Export & Compliance Center",
+    "Agent Trace",
+    "Evaluation",
+    "Policy Library",
 ])
 
 df = load_pipeline_data()
@@ -415,17 +416,17 @@ with tab1:
         inv_passed = batch.get("invariant_check_passed", True)
         if inv_passed:
             st.markdown(
-                '<div class="invariant-pass">🛡️ INVARIANT ENFORCED: 0 hard-decline events received a retry action. '
+                '<div class="invariant-pass">INVARIANT ENFORCED: 0 hard-decline events received a retry action. '
                 'Audit log confirms complete adherence to policy.</div>',
                 unsafe_allow_html=True,
             )
         else:
             st.markdown(
-                '<div class="invariant-fail">❌ INVARIANT VIOLATION: Hard decline retry detected! Check logs immediately.</div>',
+                '<div class="invariant-fail">INVARIANT VIOLATION: Hard decline retry detected! Check logs immediately.</div>',
                 unsafe_allow_html=True,
             )
 
-    st.markdown("### 🔄 Live Event Audit Trail")
+    st.markdown("### Live Event Audit Trail")
     if not df.empty:
         filter_col1, filter_col2, filter_col3 = st.columns(3)
         with filter_col1:
@@ -471,7 +472,7 @@ with tab1:
         st.info("No events in database. Use Tab 2 (Interactive Sandbox) or run scripts/batch_runner.py.")
 
     if batch:
-        with st.expander("🧪 Latest Batch Runner Diagnostics", expanded=False):
+        with st.expander("Latest Batch Runner Diagnostics", expanded=False):
             st.json(batch)
 
 
@@ -479,7 +480,7 @@ with tab1:
 # TAB 2: Interactive Sandbox
 # =============================================================================
 with tab2:
-    st.markdown("### 🧪 Interactive Payment Recovery Simulator")
+    st.markdown("### Interactive Payment Recovery Simulator")
     st.markdown(
         "Inject any custom subscription payment failure into the live ReCova pipeline. "
         "Inspect the step-by-step decision chain in real time, and simulate customer settlement!"
@@ -506,7 +507,7 @@ with tab2:
         sim_age_days = st.slider("Payment Age (Days since failure)", min_value=0, max_value=25, value=1)
         sim_prior_retries = st.slider("Prior Retries on Subscription", min_value=0, max_value=5, value=0)
 
-        btn_run = st.button("⚡ Run Through ReCova Pipeline", type="primary", use_container_width=True)
+        btn_run = st.button("Run Through ReCova Pipeline", type="primary", use_container_width=True)
 
     with s_col2:
         st.markdown("#### 2. Real-time Pipeline Execution Trace")
@@ -517,7 +518,7 @@ with tab2:
 
             # Insert synthetic event with specified age
             raw_event = {
-                "razorpay_event_id": sim_event_id,
+                "event_id": sim_event_id,
                 "payment_id": sim_payment_id,
                 "subscription_id": sim_sub,
                 "customer_id": sim_customer,
@@ -562,7 +563,7 @@ with tab2:
             # Step 1: Ingestion
             st.markdown(f"""
             <div class="sandbox-step">
-                <div class="sandbox-step-title">1️⃣ Ingested & Validated</div>
+                <div class="sandbox-step-title">Step 1: Ingested & Validated</div>
                 <b>Payment ID:</b> <code>{sim_payment_id}</code> | <b>Event ID:</b> {created_row_id}<br/>
                 <b>Amount:</b> ₹{sim_amount_inr:,.0f} | <b>Reported Error:</b> <code>{selected_error}</code>
             </div>
@@ -575,7 +576,7 @@ with tab2:
             tag_class = "tag-hard" if cls_val == "hard" else "tag-soft"
             st.markdown(f"""
             <div class="sandbox-step">
-                <div class="sandbox-step-title">2️⃣ Classification Layer</div>
+                <div class="sandbox-step-title">Step 2: Classification Layer</div>
                 <span class="tag {tag_class}">{cls_val.upper()} DECLINE</span> &nbsp;
                 <b>Confidence:</b> {conf * 100:.0f}% &nbsp; <b>Lookup Source:</b> <code>{src}</code><br/>
                 <small style="color:#8b949e">{cls_row.get('reason', '')}</small>
@@ -588,17 +589,17 @@ with tab2:
             expl = dec_row.get("rule_explanation", "")
             st.markdown(f"""
             <div class="sandbox-step">
-                <div class="sandbox-step-title">3️⃣ Decision Engine (Deterministic Rules)</div>
+                <div class="sandbox-step-title">Step 3: Decision Engine (Deterministic Rules)</div>
                 <b>Decision:</b> <code>{dec_val}</code><br/>
                 <b>Triggered Rule:</b> <code>{rule_trig}</code><br/>
-                <span style="color:#3fb950">💡 {expl}</span>
+                <span style="color:#3fb950">{expl}</span>
             </div>
             """, unsafe_allow_html=True)
 
             # Step 4: Execution
             st.markdown(f"""
             <div class="sandbox-step">
-                <div class="sandbox-step-title">4️⃣ Execution Layer</div>
+                <div class="sandbox-step-title">Step 4: Execution Layer</div>
                 Action logged to audit trail (Row ID #{result.action_log_id}). Full idempotency verified.
             </div>
             """, unsafe_allow_html=True)
@@ -622,13 +623,13 @@ with tab2:
     with rec_c2:
         st.write("")
         st.write("")
-        if st.button("💳 Simulate Customer Payment (Mark Recovered)", type="secondary", use_container_width=True):
+        if st.button("Simulate Customer Payment (Mark Recovered)", type="secondary", use_container_width=True):
             updated_id = db.record_recovery(
                 event_id=settle_event_id,
-                detail="Customer clicked recovery link & settled payment via Razorpay",
+                detail="Customer clicked recovery link & settled payment via generic gateway",
             )
             if updated_id:
-                st.success(f"🎉 Event #{settle_event_id} marked as RECOVERED! Revenue credited to metrics.")
+                st.success(f"Event #{settle_event_id} marked as RECOVERED! Revenue credited to metrics.")
                 st.cache_data.clear()
             else:
                 st.warning(f"Could not find pending action for Event #{settle_event_id} (may already be recovered or not found).")
@@ -638,7 +639,7 @@ with tab2:
 # TAB 3: Dunning & Notification Center
 # =============================================================================
 with tab3:
-    st.markdown("### 📧 Customer Dunning & Communications Center")
+    st.markdown("### Customer Dunning & Communications Center")
     st.markdown("Preview the omnichannel recovery communications dispatched automatically by ReCova.")
 
     notif_type = st.radio("Select Channel / Template", ["Email Notification", "SMS / WhatsApp Message", "CRM Escalation Ticket (Zendesk)"], horizontal=True)
@@ -661,7 +662,7 @@ with tab3:
             </p>
             <div style="text-align:center;margin:1.5rem 0;">
                 <a class="email-btn" href="#">Update Card & Settle ₹999.00 &rarr;</a>
-                <div style="font-size:0.8rem;color:#8c959f;margin-top:0.4rem;">Secured by Razorpay Payments &bull; 256-bit SSL</div>
+                <div style="font-size:0.8rem;color:#8c959f;margin-top:0.4rem;">Secured by generic gateway Payments &bull; 256-bit SSL</div>
             </div>
             <p style="font-size:0.85rem;color:#8c959f;border-top:1px solid #e1e4e8;padding-top:12px;">
                 Automatic retry schedule: Next attempt scheduled in 24 hours. To prevent service disruption, please verify your payment method.
@@ -672,11 +673,11 @@ with tab3:
     elif notif_type == "SMS / WhatsApp Message":
         st.markdown("""
         <div style="max-width:450px;margin:0 auto;background:#1a2332;border:1px solid #30363d;border-radius:16px;padding:1.5rem;">
-            <div style="color:#3fb950;font-weight:700;margin-bottom:0.5rem;">📱 WhatsApp / SMS Notification</div>
+            <div style="color:#3fb950;font-weight:700;margin-bottom:0.5rem;">WhatsApp / SMS Notification</div>
             <div style="background:#0d1117;border-radius:12px;padding:1rem;color:#e6edf3;font-size:0.9rem;line-height:1.5;">
-                ⚠️ <b>Acme Cloud Alert</b>: Your monthly subscription payment of <b>₹999</b> could not be completed.<br/><br/>
+                <b>Acme Cloud Alert</b>: Your monthly subscription payment of <b>₹999</b> could not be completed.<br/><br/>
                 Tap here to verify your payment method and avoid suspension:<br/>
-                <span style="color:#58a6ff;">https://pay.rzp.io/rcv/sub_999_recova</span><br/><br/>
+                <span style="color:#58a6ff;">https://pay.example.test/rcv/sub_999_recova</span><br/><br/>
                 <small style="color:#8b949e">Reply STOP to unsubscribe.</small>
             </div>
         </div>
@@ -711,7 +712,7 @@ with tab3:
 # TAB 4: Rules Explorer & Policy Matrix
 # =============================================================================
 with tab4:
-    st.markdown("### 📜 Deterministic Rules Explorer & Policy Matrix")
+    st.markdown("### Deterministic Rules Explorer & Policy Matrix")
     st.markdown(
         "ReCova evaluates recovery rules in strict top-to-bottom priority. "
         "The first rule whose conditions match is executed. Every decision is 100% reproducible with written justification."
@@ -789,7 +790,7 @@ with tab4:
 # TAB 5: Export & Compliance Center
 # =============================================================================
 with tab5:
-    st.markdown("### 💾 Export & Audit Trail Compliance Center")
+    st.markdown("### Export & Audit Trail Compliance Center")
     st.markdown(
         "Download complete forensic audit records of all events, classifications, rules triggered, "
         "and execution payloads for compliance, financial reconciliation, and SOC2 audits."
@@ -799,11 +800,11 @@ with tab5:
         c1, c2 = st.columns(2)
 
         with c1:
-            st.markdown("#### 📄 CSV Audit Trail")
+            st.markdown("#### CSV Audit Trail")
             csv_buffer = io.StringIO()
             df.to_csv(csv_buffer, index=False)
             st.download_button(
-                label="📥 Download Audit Trail (CSV)",
+                label="Download Audit Trail (CSV)",
                 data=csv_buffer.getvalue(),
                 file_name=f"recova_audit_trail_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
                 mime="text/csv",
@@ -813,23 +814,74 @@ with tab5:
             st.caption(f"Contains {len(df)} records formatted for Excel / Google Sheets.")
 
         with c2:
-            st.markdown("#### 🗄️ JSON Structured Logs")
+            st.markdown("#### JSON Structured Logs")
             json_str = df.to_json(orient="records", indent=2)
             st.download_button(
-                label="📥 Download Audit Trail (JSON)",
+                label="Download Audit Trail (JSON)",
                 data=json_str,
                 file_name=f"recova_audit_trail_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
                 mime="application/json",
                 use_container_width=True,
             )
-            st.caption(f"Contains full JSON payloads and foreign-key references.")
+            st.caption("Contains full JSON payloads and foreign-key references.")
 
         st.markdown("---")
-        st.markdown("#### 🔎 Raw Event Inspection")
+        st.markdown("#### Raw Event Inspection")
         selected_event_idx = st.selectbox("Select Record to Inspect Raw Payload", range(min(len(df), 50)), format_func=lambda i: f"Event #{df.iloc[i].get('event_id')} — {df.iloc[i].get('payment_id')} ({df.iloc[i].get('error_code')})")
         st.json(df.iloc[selected_event_idx].to_dict())
     else:
         st.info("No audit logs recorded yet.")
+
+with tab6:
+    st.subheader("Agent Trace")
+    with db.get_connection() as conn:
+        decisions = conn.execute("SELECT id, decision, decision_source FROM decisions ORDER BY id DESC LIMIT 200").fetchall()
+    if decisions:
+        selected = st.selectbox("Decision", decisions, format_func=lambda r: f"#{r['id']} · {r['decision']} · {r['decision_source']}")
+        with db.get_connection() as conn:
+            row = conn.execute("SELECT * FROM decisions WHERE id=?", (selected["id"],)).fetchone()
+            steps = conn.execute("SELECT step,tool,args_json,result_json FROM agent_trace WHERE decision_id=? ORDER BY step", (selected["id"],)).fetchall()
+        st.write({"rule_decision": row["rule_decision"], "llm_decision": row["llm_decision"], "final_decision": row["final_decision"], "decision_source": row["decision_source"]})
+        st.dataframe(pd.DataFrame([{"step": x["step"], "tool": x["tool"], "args": x["args_json"], "result": x["result_json"]} for x in steps]), use_container_width=True)
+        st.write({"guard_violations": json.loads(row["guard_violations_json"] or "[]"), "repairs": json.loads(row["guard_repair_json"] or "null"), "overridden": row["decision_source"] == "guard_override", "citations_valid": row["citation_valid"], "citations_total": row["citation_total"]})
+    else:
+        st.info("No decisions are recorded yet.")
+
+with tab7:
+    st.subheader("Evaluation")
+    result_files = sorted(Path("eval/results").glob("**/results.json"), key=lambda p: p.stat().st_mtime, reverse=True) if Path("eval/results").exists() else []
+    if not result_files:
+        st.info("No evaluation results found. Run the offline mock evaluation to create eval/results/<timestamp>/results.json.")
+    else:
+        result_path = st.selectbox("Result file", result_files, format_func=str)
+        result_data = json.loads(result_path.read_text(encoding="utf-8"))
+        if result_data.get("metadata", {}).get("provider") == "mock":
+            st.error("PLUMBING CHECK ONLY - mock provider, not LLM performance.")
+        st.json(result_data.get("metadata", {}))
+        if result_data.get("metrics"):
+            system_rows = [{"system": name, **values} for name, values in result_data["metrics"].items()]
+            normalized = pd.json_normalize(system_rows)
+            st.dataframe(normalized, use_container_width=True)
+            numeric = normalized.select_dtypes(include="number")
+            if not numeric.empty:
+                st.bar_chart(numeric)
+        sweep_rows = result_data.get("sensitivity", [])
+        if sweep_rows:
+            st.markdown("#### Guard spacing sensitivity")
+            st.dataframe(pd.DataFrame(sweep_rows), use_container_width=True)
+
+with tab8:
+    st.subheader("Policy Library")
+    query = st.text_input("Search policy clauses")
+    top_k = st.slider("Results", min_value=1, max_value=20, value=5)
+    if query:
+        try:
+            policy_rows = search_policy(query, top_k)
+            for policy in policy_rows:
+                st.markdown(f"**{policy['id']}** · {policy['source_doc']} · score {policy['score']:.3f}")
+                st.write(policy["text"])
+        except FileNotFoundError:
+            st.info("Policy index is not built. Run python scripts/build_policy_index.py first.")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Footer
@@ -837,7 +889,7 @@ with tab5:
 st.markdown("---")
 st.markdown("""
 <div style="text-align:center;color:#444d56;font-size:0.8rem;padding-bottom:1rem;">
-    ReCova · Razorpay Buildathon · Revenue Recovery Track ·
-    Rules-based · No LLMs · Zero Black-Box Decisions
+    ReCova · generic gateway Buildathon · Revenue Recovery Track ·
+    Deterministic rules with an offline simulator
 </div>
 """, unsafe_allow_html=True)

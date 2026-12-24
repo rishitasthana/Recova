@@ -45,3 +45,17 @@ logs/
 # Data / secrets
 data/*.db
 data/*.sqlite
+
+# Local Python environment and deterministic generated simulator datasets
+.venv/
+data/sim_data_seed_*.json
+data/llm_cache/
+data/index/
+data/recovery_history_*.csv
+models/*.joblib
+models/*.png
+
+# Evaluation scratch policy index
+data/eval-index/
+
+eval/results/

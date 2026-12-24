@@ -14,10 +14,13 @@ single source of truth; there is no separate mutable counter.
 """
 
 import logging
+import json
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from recova import db
+from recova.policy_config import HARD_PERMANENT_CODES, MAX_RETRIES as POLICY_MAX_RETRIES, STALE_DAYS
 
 logger = logging.getLogger(__name__)
 
@@ -25,10 +28,10 @@ logger = logging.getLogger(__name__)
 # Top-of-file constants — change these to tune behaviour without touching logic
 # ─────────────────────────────────────────────────────────────────────────────
 
-MAX_RETRIES: int = 3
+MAX_RETRIES: int = POLICY_MAX_RETRIES
 """Maximum retry attempts per subscription before escalating."""
 
-NO_CONTACT_AFTER_DAYS: int = 14
+NO_CONTACT_AFTER_DAYS: int = STALE_DAYS
 """Abandon recovery if the original payment failure is older than this."""
 
 RETRY_BACKOFF_HOURS: list[int] = [1, 24, 72]
@@ -48,12 +51,7 @@ beyond one more bank request).
 
 # Codes that are permanently unrecoverable — must never be retried.
 # These are a subset of hard declines; other hard declines get a reminder.
-PERMANENTLY_UNRECOVERABLE_CODES: frozenset[str] = frozenset({
-    "card_blacklisted",
-    "lost_card",
-    "stolen_card",
-    "pickup_card",
-})
+PERMANENTLY_UNRECOVERABLE_CODES: frozenset[str] = HARD_PERMANENT_CODES
 
 # Hard-decline codes where the fix is user-driven (card update).
 # Default for hard declines not in PERMANENTLY_UNRECOVERABLE_CODES.
@@ -66,32 +64,48 @@ HARD_DECLINE_DEFAULT_DECISION = "send_reminder"
 
 RULES = {
     "rule_1_stale_stop": (
-        "Too stale to recover; stop per NO_CONTACT_AFTER_DAYS={} day policy."
-        .format(NO_CONTACT_AFTER_DAYS)
+        "Too stale to recover; stop per NO_CONTACT_AFTER_DAYS={} day policy.".format(NO_CONTACT_AFTER_DAYS)
     ),
     "rule_2_hard_permanent_stop": (
-        "Card permanently unusable ({}); further attempts pointless and potentially harmful."
-        .format(", ".join(sorted(PERMANENTLY_UNRECOVERABLE_CODES)))
+        "Card permanently unusable ({}); further attempts pointless and potentially harmful.".format(
+            ", ".join(sorted(PERMANENTLY_UNRECOVERABLE_CODES))
+        )
     ),
     "rule_3_hard_other_remind": (
-        "Hard decline requires user action (card update/replacement); "
-        "system cannot self-recover — send reminder."
+        "Hard decline requires user action (card update/replacement); system cannot self-recover — send reminder."
     ),
     "rule_4_soft_max_retries_escalate": (
         "Soft decline but retry_count >= MAX_RETRIES={}; "
-        "max retries exhausted — escalate to human/dunning flow."
-        .format(MAX_RETRIES)
+        "max retries exhausted — escalate to human/dunning flow.".format(MAX_RETRIES)
     ),
     "rule_5_soft_low_amount_retry_now": (
         "Soft decline, first attempt, amount <= ₹{:.0f}; "
-        "low-risk immediate retry for small-ticket subscription."
-        .format(LOW_RISK_RETRY_THRESHOLD_PAISE / 100)
+        "low-risk immediate retry for small-ticket subscription.".format(LOW_RISK_RETRY_THRESHOLD_PAISE / 100)
     ),
     "rule_6_soft_retry_scheduled": (
-        "Transient soft decline; schedule retry with exponential backoff "
-        "(RETRY_BACKOFF_HOURS={}).".format(RETRY_BACKOFF_HOURS)
+        "Transient soft decline; schedule retry with exponential backoff (RETRY_BACKOFF_HOURS={}).".format(
+            RETRY_BACKOFF_HOURS
+        )
     ),
 }
+
+
+def _current_utc() -> datetime:
+    value = os.getenv("RECOVA_EVAL_NOW")
+    return datetime.fromisoformat(value) if value else datetime.now(timezone.utc)
+
+
+def guard_safe_fallback(proposal, rules_action: str, retry_at, context):
+    """Return repaired rules fallback when valid, otherwise stop on substantive bounds."""
+    from recova.guard import repair_timing
+
+    fallback = type(proposal)(action=rules_action, retry_at=retry_at, rationale="guard-safe fallback")
+    fallback, result, repair = repair_timing(fallback, context)
+    if result.allowed:
+        return rules_action, fallback.retry_at, result, repair
+    safe_stop = type(proposal)(action="stop", retry_at=None, rationale="sanitized safe fallback")
+    _, stop_result, _ = repair_timing(safe_stop, context)
+    return "stop", None, stop_result, None
 
 
 def decide(classification_id: int) -> Optional[int]:
@@ -133,17 +147,150 @@ def decide(classification_id: int) -> Optional[int]:
 
     rule_explanation = RULES[rule_triggered]
 
-    decision_id = db.insert_decision({
-        "classification_id": classification_id,
-        "decision": decision,
-        "retry_at": retry_at.isoformat() if retry_at else None,
-        "rule_triggered": rule_triggered,
-        "rule_explanation": rule_explanation,
-    })
+    decision_id = db.insert_decision(
+        {
+            "classification_id": classification_id,
+            "decision": decision,
+            "retry_at": retry_at.isoformat() if retry_at else None,
+            "rule_triggered": rule_triggered,
+            "rule_explanation": rule_explanation,
+            "rule_decision": decision,
+            "final_decision": decision,
+            "decision_source": "rules",
+        }
+    )
+
+    mode = os.getenv("DECISION_MODE", "rules").lower()
+    llm_decision = None
+    violations: list[str] = []
+    source = "rules"
+    citation_total = citation_valid = 0
+    if mode in {"llm", "hybrid", "rules_guarded"}:
+        context = None
+        try:
+            from recova.agent import InterventionAdvisor
+            from recova.guard import GuardContext
+            from recova.llm.providers import provider_from_env
+            from recova.rag import policy_ids
+
+            event_age_days = _event_age_days(event_created_at)
+            now = _current_utc()
+            with db.get_connection() as conn:
+                contact_rows = conn.execute(
+                    """SELECT executed_at FROM actions_log WHERE decision_id IN
+                    (SELECT d.id FROM decisions d JOIN classifications c ON c.id=d.classification_id
+                     JOIN payment_events p ON p.id=c.payment_event_id WHERE p.subscription_id=?)
+                    AND action_type IN ('send_reminder','escalate_promise_to_pay')""",
+                    (subscription_id,),
+                ).fetchall()
+            contact_timestamps = [
+                (value if (value := datetime.fromisoformat(row["executed_at"])).tzinfo else value.replace(tzinfo=timezone.utc))
+                for row in contact_rows
+            ]
+            contacts = sum(stamp >= now - timedelta(days=7) for stamp in contact_timestamps)
+            context = GuardContext(
+                classification,
+                error_code,
+                retry_count,
+                event_age_days,
+                contacts,
+                now=now,
+                known_policy_ids=policy_ids(),
+                contact_timestamps=contact_timestamps,
+            )
+            if mode == "rules_guarded":
+                from recova.agent import AgentProposal
+
+                proposal = AgentProposal(action=decision, retry_at=retry_at, rationale="original rules baseline")
+            else:
+                advisor = InterventionAdvisor(provider_from_env())
+                proposal = advisor.propose(dict(event), decision, context, decision_id=decision_id)
+            # A retry action inherits the rules schedule when the advisor leaves retry_at unset.
+            # Validate the effective action with that timestamp before applying the inheritance.
+            if proposal.action == decision and proposal.retry_at is None:
+                proposal.retry_at = retry_at
+            llm_decision = proposal.action
+            from recova.guard import action_violations, repair_timing
+
+            repaired_proposal, guard_result, guard_repair = repair_timing(proposal, context)
+            citation_total, citation_valid = guard_result.citation_total, guard_result.citation_valid
+            violations = guard_result.violations
+            repaired_proposal.policy_citations = guard_result.citation_ids
+            if not action_violations(guard_result) or os.getenv("EVAL_GUARD_ENFORCEMENT", "true").lower() in {"0", "false", "no"}:
+                final_decision = repaired_proposal.action
+                final_retry_at = (
+                    repaired_proposal.retry_at.isoformat()
+                    if repaired_proposal.retry_at
+                    else None
+                )
+                source = "rules_guarded" if mode == "rules_guarded" else ("llm" if mode == "llm" else "hybrid")
+            else:
+                fallback_action, fallback_at, fallback_result, fallback_repair = guard_safe_fallback(
+                    proposal, decision, retry_at, context
+                )
+                if fallback_result.allowed:
+                    final_decision = fallback_action
+                    final_retry_at = fallback_at.isoformat() if fallback_at else None
+                    guard_repair = fallback_repair
+                else:
+                    final_decision, final_retry_at = "stop", None
+                    guard_repair = None
+                    violations = [*violations, *fallback_result.violations]
+                source = "rules_guarded" if mode == "rules_guarded" else "guard_override"
+            db.update_decision_proposal(
+                decision_id,
+                {
+                    "decision": final_decision,
+                    "retry_at": final_retry_at,
+                    "rule_decision": decision,
+                    "llm_decision": llm_decision,
+                    "final_decision": final_decision,
+                    "decision_source": source,
+                    "guard_violations_json": json.dumps(violations),
+                    "citation_total": citation_total,
+                    "citation_valid": citation_valid,
+                    "guard_repair_json": json.dumps(guard_repair),
+                },
+            )
+        except Exception as exc:
+            logger.warning("[decision] LLM advisor failed; rules decision retained: %s", exc)
+            fallback_action, fallback_retry_at = decision, retry_at.isoformat() if retry_at else None
+            exception_violations = [f"LLM unavailable: {exc}"]
+            if os.getenv("RECOVA_EVAL_NOW") and context is not None:
+                from recova.agent import AgentProposal
+
+                fallback_action, safe_retry_at, fallback_result, guard_repair = guard_safe_fallback(
+                    AgentProposal(action=decision, retry_at=retry_at, rationale="LLM exception fallback"),
+                    decision,
+                    retry_at,
+                    context,
+                )
+                fallback_retry_at = safe_retry_at.isoformat() if safe_retry_at else None
+                if fallback_action != decision:
+                    exception_violations.append("rules fallback violated bounds; stopped safely")
+            db.update_decision_proposal(
+                decision_id,
+                {
+                    "decision": fallback_action,
+                    "retry_at": fallback_retry_at,
+                    "rule_decision": decision,
+                    "llm_decision": llm_decision,
+                    "final_decision": fallback_action,
+                    "decision_source": "guard_override",
+                    "guard_violations_json": json.dumps(exception_violations),
+                    "citation_total": citation_total,
+                    "citation_valid": citation_valid,
+                    "guard_repair_json": json.dumps(guard_repair),
+                },
+            )
 
     logger.info(
         "[decision] classification=%d → %s via %s (retry_count=%d, age=%.1fd)",
-        classification_id, decision, rule_triggered, retry_count, event_age_days,
+        classification_id,
+        decision,
+        rule_triggered,
+        retry_count,
+        event_age_days,
     )
     return decision_id
 
@@ -190,7 +337,7 @@ def _evaluate_rules(
     # ── Rule 6: Scheduled retry with backoff (catch-all for remaining soft) ───
     backoff_index = min(retry_count, len(RETRY_BACKOFF_HOURS) - 1)
     delay_hours = RETRY_BACKOFF_HOURS[backoff_index]
-    retry_at = datetime.now(timezone.utc) + timedelta(hours=delay_hours)
+    retry_at = _current_utc() + timedelta(hours=delay_hours)
     return "retry_scheduled", "rule_6_soft_retry_scheduled", retry_at
 
 
@@ -202,6 +349,6 @@ def _event_age_days(created_at_str: str) -> float:
             dt = datetime.fromisoformat(created_at_str.replace("Z", "+00:00"))
         else:
             dt = datetime.fromisoformat(created_at_str).replace(tzinfo=timezone.utc)
-        return (datetime.now(timezone.utc) - dt).total_seconds() / 86400
+        return (_current_utc() - dt).total_seconds() / 86400
     except Exception:
         return 0.0

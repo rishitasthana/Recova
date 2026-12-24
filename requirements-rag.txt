@@ -1,0 +1,2 @@
+# Optional local embedding implementation for SentenceTransformerEmbedder.
+sentence-transformers>=3.0,<6.0

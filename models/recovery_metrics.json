@@ -1,0 +1,95 @@
+{
+  "calibration": {
+    "method": "sigmoid logistic calibration on separate calibration slice",
+    "n_bins": 10
+  },
+  "dataset": "data/recovery_history_seed_50000_n_20000.csv",
+  "feature_columns": [
+    "decline_subtype",
+    "amount_bucket",
+    "retry_count",
+    "retry_delay_hours",
+    "day_of_month",
+    "hour",
+    "days_since_failure",
+    "customer_tenure_days",
+    "past_failure_count",
+    "customer_segment"
+  ],
+  "permutation_feature_importance": [
+    {
+      "feature": "decline_subtype",
+      "mean": 0.31997658836078063,
+      "std": 0.00745918733591373
+    },
+    {
+      "feature": "retry_count",
+      "mean": 0.01337731802964437,
+      "std": 0.002134623603077067
+    },
+    {
+      "feature": "day_of_month",
+      "mean": 0.011242217845519709,
+      "std": 0.0011024061569898374
+    },
+    {
+      "feature": "customer_segment",
+      "mean": 0.010775867454206852,
+      "std": 0.0013970166787776878
+    },
+    {
+      "feature": "amount_bucket",
+      "mean": 0.010269537032918885,
+      "std": 0.0008392668717213371
+    },
+    {
+      "feature": "retry_delay_hours",
+      "mean": 0.00572497370896589,
+      "std": 0.00179034460203351
+    },
+    {
+      "feature": "customer_tenure_days",
+      "mean": 0.0013538237650295715,
+      "std": 0.0003488689560009473
+    },
+    {
+      "feature": "past_failure_count",
+      "mean": -3.598202697737326e-05,
+      "std": 0.0006968674480993508
+    },
+    {
+      "feature": "hour",
+      "mean": -0.00011485929444883987,
+      "std": 0.00039547079636900436
+    },
+    {
+      "feature": "days_since_failure",
+      "mean": -0.000373646696808098,
+      "std": 0.0005316639926642674
+    }
+  ],
+  "seed": 50000,
+  "split": {
+    "calibration_end": "2023-05-26T20:08:12+00:00",
+    "calibration_rows": 3000,
+    "calibration_start": "2022-10-19T18:01:37+00:00",
+    "method": "chronological 70/15/15 train/calibration/validation",
+    "timestamps_disjoint": true,
+    "train_end": "2022-10-19T16:16:25+00:00",
+    "train_rows": 14000,
+    "train_start": "2020-01-01T00:00:00+00:00",
+    "validation_end": "2023-12-31T23:59:59+00:00",
+    "validation_rows": 3000,
+    "validation_start": "2023-05-26T21:53:24+00:00"
+  },
+  "subtype_only_baseline": {
+    "brier_score": 0.15448479230531278,
+    "pr_auc": 0.6288770660177336,
+    "roc_auc": 0.8242053094479308
+  },
+  "validation_metrics": {
+    "brier_score": 0.1479808191240718,
+    "pr_auc": 0.7067467077787012,
+    "roc_auc": 0.8537290623333647
+  }
+}
