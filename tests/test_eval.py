@@ -98,6 +98,38 @@ def test_mock_ci_smoke_finishes_and_writes_outputs(tmp_path, monkeypatch):
     assert main(["--n", "100", "--seeds", "90003", "--results-root", str(tmp_path)]) == 0
     assert time.perf_counter() - started < 60
     assert list(tmp_path.glob("*/per_case.csv"))
+    result_path = next(tmp_path.glob("*/results.json"))
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    metrics = result["metrics"]
+    rules = metrics["rules_original"]
+    guarded = metrics["rules_guarded"]
+    assert rules["retries_executed"] > 0
+    assert rules["recovery_rate"] > 0
+    assert abs(rules["recovery_rate"] - guarded["recovery_rate"]) <= 0.10
+    per_case = list(__import__("csv").DictReader(result_path.with_name("per_case.csv").open(encoding="utf-8")))
+    for system in metrics:
+        rows = [row for row in per_case if row["system"] == system and row["injected"] == "False"]
+        assert sum(int(row["retries_executed"]) for row in rows) == sum(
+            int(row["retry_decisions"]) for row in rows
+        ), system
+
+
+def test_eval_reports_swallowed_case_exceptions(tmp_path, monkeypatch, capsys):
+    import eval.run_eval as evaluator
+
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setattr(evaluator, "_run_case", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("case boom")))
+    assert main([
+        "--n", "1", "--seeds", "90011", "--systems", "rules_original",
+        "--results-root", str(tmp_path),
+    ]) == 0
+    result_path = next(tmp_path.glob("*/results.json"))
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    assert result["metrics"]["rules_original"]["cases_errored"] == 1
+    report = result_path.with_name("RESULTS.md").read_text(encoding="utf-8")
+    assert report.startswith("PLUMBING CHECK ONLY - mock provider, not LLM performance.\n\nWARNING:")
+    assert "| rules_original | 0 | 0 | 0 | 0 | 1 |" in report
+    assert "Swallowed per-case exception counts" in capsys.readouterr().out
 
 
 import os
@@ -151,6 +183,19 @@ def test_tool_using_mock_exercises_agent_trace_ablations(monkeypatch, small_reco
     assert no_policy["unavailable_tools"] >= 1
     assert no_probability["unavailable_tools"] >= 1
     assert small_recovery_model.is_file()
+
+
+def test_customer_segment_no_profile_is_reported_as_tool_declined(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setenv("LLM_MODEL", "mock-deterministic")
+    monkeypatch.setenv("MOCK_LLM_MODE", "cooperative")
+    row = _run_case(cases(90011, 1)[0], "llm_only", False)
+    segment_calls = [item for item in row["tool_trace"] if item["tool"] == "get_customer_segment"]
+    assert segment_calls
+    assert all(item["status"] == "tool declined" for item in segment_calls)
+    assert all(item["reason"] == "segment unavailable" for item in segment_calls)
+    assert row["unavailable_tools"] == 0
+    assert row["tool_declined"] == len(segment_calls)
 
 
 def test_eval_requires_recovery_model_unless_explicitly_allowed(tmp_path, monkeypatch):
