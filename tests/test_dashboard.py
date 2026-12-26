@@ -33,3 +33,55 @@ def test_dashboard_renders_with_mixed_timestamp_formats(tmp_path, monkeypatch):
         assert "Policy Library" in [s.value for s in app.subheader]
     finally:
         db.reset_db_path()
+
+
+def _app(tmp_path, monkeypatch):
+    monkeypatch.setenv("BATCH_RESULTS_PATH", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("DECISION_MODE", "rules")
+    monkeypatch.chdir(tmp_path)  # No eval/results here unless the test writes one.
+    return AppTest.from_file(str(APP), default_timeout=60)
+
+
+def test_sandbox_prior_retries_count_for_that_payment_only(tmp_path, monkeypatch):
+    db.init_db(str(tmp_path / "sandbox.sqlite3"))
+    try:
+        app = _app(tmp_path, monkeypatch).run()
+        next(s for s in app.slider if s.label.startswith("Prior Retries")).set_value(3)
+        next(b for b in app.button if b.label == "Run Through ReCova Pipeline").click()
+        app.run()
+        assert not app.exception
+        with db.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT d.decision FROM decisions d JOIN classifications c ON c.id=d.classification_id "
+                "JOIN payment_events p ON p.id=c.payment_event_id WHERE p.status='failed'").fetchall()
+        assert [r["decision"] for r in rows] == ["escalate_promise_to_pay"]
+        assert db.get_summary_metrics()["total_events"] == 1
+
+        # A second run starts clean instead of inheriting the first run's retries.
+        next(s for s in app.slider if s.label.startswith("Prior Retries")).set_value(0)
+        next(b for b in app.button if b.label == "Run Through ReCova Pipeline").click()
+        app.run()
+        with db.get_connection() as conn:
+            assert conn.execute("SELECT decision FROM decisions ORDER BY id DESC LIMIT 1").fetchone()[0] == "retry_now"
+    finally:
+        db.reset_db_path()
+
+
+def test_evaluation_tab_flags_unfinished_runs_and_chance_results(tmp_path, monkeypatch):
+    pair = {"compliant_recovery_ci95": [-0.03, 0.18], "compliant_recovery_difference_mean": 0.06}
+    out = tmp_path / "eval" / "results" / "run1"
+    out.mkdir(parents=True)
+    (out / "results.json").write_text(json.dumps({
+        "metadata": {"provider": "openai-compatible", "model": "m", "seeds": [90001], "n_per_seed": 5, "partial": True},
+        "metrics": {"hybrid": {"recovery_rate": 0.5, "compliant_recovery_rate": 0.5, "bound_violation_rate": 0.0}},
+        "paired_vs_rules": {"hybrid": {"primary_vs_rules_guarded": pair}},
+    }), encoding="utf-8")
+    db.init_db(str(tmp_path / "eval.sqlite3"))
+    try:
+        app = _app(tmp_path, monkeypatch).run()
+        assert not app.exception
+        assert any("Unfinished run" in w.value for w in app.warning)
+        table = next(d.value for d in app.dataframe if "Reading" in d.value.columns)
+        assert list(table["Reading"]) == ["Could be chance"]
+    finally:
+        db.reset_db_path()

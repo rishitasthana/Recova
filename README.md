@@ -9,7 +9,18 @@ ReCova recovers failed subscription payments. When a payment fails, an LLM advis
 
 The project runs fully offline: payments, declines and recovery outcomes come from a seeded simulator, so no payment-gateway account, credentials or real customer data are involved.
 
-<!-- Add 3-4 screenshots or a short demo GIF here: Agent Trace tab, Evaluation tab, Overview tab. -->
+![Agent Trace tab: the agent proposed an immediate retry at night, and the guard moved it to 8 a.m.](docs/images/agent-trace.png)
+
+*A real decision by Gemini 3.5 Flash-Lite on a simulated payment. The agent chose its own tools and proposed an immediate retry. The guard moved it out of quiet hours.*
+
+<details>
+<summary>More screenshots: Overview and Sandbox</summary>
+
+![Overview tab with simulated payments handled by the rules](docs/images/overview.png)
+
+![Sandbox tab showing each step for one simulated payment](docs/images/sandbox.png)
+
+</details>
 
 ## What it does
 
@@ -93,6 +104,7 @@ The harness compares systems on identical, seeded, held-out cases with a fresh d
 | --- | --- |
 | `rules_original` | The original deterministic rules, no guard |
 | `rules_guarded` | The same rules passed through the guard and repair logic. **The fair baseline for judging the LLM.** |
+| `rules_guarded_reminder` | `rules_guarded`, but permanent declines get a reminder instead of a stop. Shows what one extra rule adds without an LLM. |
 | `llm_only` | LLM advisor with guard enforcement off; violations are still measured |
 | `hybrid_no_policy` | Hybrid with policy search disabled |
 | `hybrid_no_probability` | Hybrid with the recovery model disabled |
@@ -137,7 +149,7 @@ With the offline embedder, the correct policy clause is in the top 3 results for
 
 ### System comparison
 
-**Real-provider results pending.** No real-LLM evaluation has been run on this snapshot. Reports under `eval/results/` from the mock provider are plumbing checks and are labelled as such.
+**Final results pending.** A planned run with Gemini 3.5 Flash-Lite (300 new cases) is in progress. Its cases, main comparison and size were fixed before it started, and the result will be reported whichever way it goes. An earlier 50-case trial was too small to separate the LLM from the guarded rules. See the 2026-12-27 section of [docs/EVAL_METHOD.md](docs/EVAL_METHOD.md).
 
 <!-- When a real run exists, add: provider/model, N and seeds, a table of raw and compliant recovery with paired CIs vs rules_guarded, violation rates, cost and latency per 1,000 decisions, and the compromise rates. Report the result as measured, even if the LLM does not beat rules_guarded. -->
 
@@ -182,10 +194,10 @@ data/policies/  synthetic policy clauses (with stable IDs)
 scripts/        data generation, training, indexing, smoke test
 eval/           evaluation harness, sweeps, diagnostics
 dashboard/      Streamlit UI
-docs/           architecture, evaluation method, model card
+docs/           architecture, evaluation method, model card, screenshots
 tests/          pytest suite (runs offline; CI uses the mock provider)
 ```
 
 ## License
 
-Add a license file (for example MIT) before sharing the repository publicly.
+[MIT](LICENSE)

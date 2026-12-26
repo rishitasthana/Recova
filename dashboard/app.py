@@ -1,17 +1,13 @@
 """
-dashboard/app.py — ReCova Streamlit Dashboard
+dashboard/app.py: ReCova Streamlit dashboard.
 
-Live interactive view of the payment recovery pipeline:
-  - Tab 1: Overview & Live Feed (KPIs, Plotly charts, audit table, batch summary)
-  - Tab 2: Interactive Sandbox (Test custom payment failure, watch pipeline live, simulate recovery)
-  - Tab 3: Dunning & Notification Center (HTML email, SMS/WhatsApp & CRM escalation ticket previews)
-  - Tab 4: Rules Explorer & Policy Matrix (Deterministic rules, precedence, trigger metrics)
-  - Tab 5: Export & Audit Center (One-click CSV & JSON downloads)
+Tabs: Overview, Agent Trace, Evaluation, Sandbox, Rules, Messages, Policy Library, Export.
 
 USAGE:
   streamlit run dashboard/app.py
 """
 
+import html
 import io
 import json
 import os
@@ -22,7 +18,6 @@ from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
-import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
 
@@ -38,6 +33,7 @@ from recova.decision_engine import (
     NO_CONTACT_AFTER_DAYS,
     RETRY_BACKOFF_HOURS,
 )
+from recova.messages import LIMITS, _fallback as template_message, validate_message
 from recova.pipeline import process_failed_payment
 from recova.rag import search_policy
 
@@ -45,7 +41,7 @@ from recova.rag import search_policy
 # Page config
 # ─────────────────────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="ReCova — AI Revenue Recovery Agent",
+    page_title="ReCova: payment recovery agent",
     page_icon=None,
     layout="wide",
     initial_sidebar_state="expanded",
@@ -67,20 +63,17 @@ html, body, [class*="css"] {
 .main { background-color: #0d1117; color: #e6edf3; }
 
 .header-container {
-    background: linear-gradient(135deg, #161b26 0%, #0d1117 50%, #152238 100%);
+    background: #161b22;
     border: 1px solid #30363d;
     border-radius: 16px;
     padding: 1.8rem 2.2rem;
     margin-bottom: 1.2rem;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
 }
 
 .header-title {
-    font-size: 2.3rem;
-    font-weight: 800;
-    background: linear-gradient(90deg, #58a6ff, #a371f7, #f778ba);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
+    font-size: 2rem;
+    font-weight: 700;
+    color: #e6edf3;
     margin: 0;
     display: flex;
     align-items: center;
@@ -149,35 +142,13 @@ html, body, [class*="css"] {
     margin-bottom: 0.4rem;
 }
 
-.email-mockup {
-    background: #ffffff;
-    color: #1f2328;
-    border-radius: 12px;
-    padding: 2rem;
-    box-shadow: 0 4px 18px rgba(0,0,0,0.4);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-    max-width: 650px;
-    margin: 0 auto;
-}
-
-.email-btn {
-    display: inline-block;
-    background: #0969da;
-    color: #ffffff !important;
-    text-decoration: none;
-    font-weight: 600;
-    padding: 12px 24px;
-    border-radius: 6px;
-    margin: 1rem 0;
-}
-
-.ticket-box {
+.message-box {
     background: #161b22;
-    border-left: 4px solid #a371f7;
-    border-radius: 0 8px 8px 0;
-    padding: 1.2rem 1.5rem;
+    border: 1px solid #30363d;
+    border-radius: 10px;
+    padding: 1.2rem 1.4rem;
     color: #e6edf3;
-    font-family: monospace;
+    line-height: 1.6;
 }
 </style>
 """, unsafe_allow_html=True)
@@ -224,7 +195,6 @@ PLOTLY_DARK = dict(
     paper_bgcolor="#0d1117",
     plot_bgcolor="#161b22",
     font=dict(color="#8b949e", family="Inter"),
-    title_font=dict(color="#e6edf3"),
 )
 
 DECISION_COLORS = {
@@ -251,25 +221,28 @@ with st.sidebar:
         st.rerun()
 
     st.markdown("---")
-    st.markdown("#### System Status")
-    st.success("Decision Engine: Online")
-    st.success("Invariant Monitor: Enforcing")
-    st.info("API: http://127.0.0.1:8000")
+    st.markdown("#### Settings in use")
+    st.markdown(
+        f"- **Decision mode:** `{os.getenv('DECISION_MODE', 'rules')}`\n"
+        f"- **LLM provider:** `{os.getenv('LLM_PROVIDER', 'mock')}`\n"
+        f"- **Max retries:** {MAX_RETRIES}\n"
+        f"- **Stop after:** {NO_CONTACT_AFTER_DAYS} days"
+    )
 
     st.markdown("---")
     st.markdown("#### Legend")
     st.markdown("""
-- **Hard**: Permanent card failure (unusable)
-- **Soft**: Transient failure (retriable)
-- **retry_now**: Immediate retry for small-ticket (≤ ₹500)
-- **retry_scheduled**: Backoff retry (1h, 24h, 72h)
-- **send_reminder**: Customer action needed
-- **escalate**: Human concierge / promise-to-pay
-- **stop**: Recovery abandoned (policy/risk)
+- **Hard**: needs the customer to act, or can never be retried
+- **Soft**: temporary failure that can be retried
+- **retry_now**: first retry of a small payment (₹500 or less)
+- **retry_scheduled**: later retry (1h, 24h, 72h)
+- **send_reminder**: ask the customer to act
+- **escalate_promise_to_pay**: hand over to a person
+- **stop**: no further action
 """)
 
     st.markdown("---")
-    st.caption("generic gateway Buildathon · Revenue Recovery Track")
+    st.caption("All payments and outcomes are simulated.")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -279,8 +252,8 @@ st.markdown("""
 <div class="header-container">
     <div class="header-title">ReCova</div>
     <div class="header-sub">
-        AI Autonomous Revenue Recovery Agent &nbsp;·&nbsp; Offline Simulator &nbsp;·&nbsp;
-        LLM Advisor &nbsp;·&nbsp; Deterministic Policy Guard &nbsp;·&nbsp; Traceable Audit Trail
+        Recovers failed subscription payments. An LLM agent proposes, a deterministic guard decides,
+        and every step is logged. Simulated data only.
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -288,15 +261,15 @@ st.markdown("""
 # ─────────────────────────────────────────────────────────────────────────────
 # Tabs
 # ─────────────────────────────────────────────────────────────────────────────
-tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
-    "Overview & Live Feed",
-    "Interactive Sandbox",
-    "Dunning & Notification Center",
-    "Rules Explorer & Policy Matrix",
-    "Export & Compliance Center",
+tab1, tab6, tab7, tab2, tab4, tab3, tab8, tab5 = st.tabs([
+    "Overview",
     "Agent Trace",
     "Evaluation",
+    "Sandbox",
+    "Rules",
+    "Messages",
     "Policy Library",
+    "Export",
 ])
 
 df = load_pipeline_data()
@@ -309,43 +282,46 @@ batch = load_batch_results()
 with tab1:
     k1, k2, k3, k4 = st.columns(4)
     with k1:
-        st.metric("Total Failed Events", metrics.get("total_events", 0))
+        st.metric("Failed payments", metrics.get("total_events", 0))
     with k2:
-        st.metric("Revenue at Risk", fmt_inr(metrics.get("revenue_at_risk_paise", 0)))
+        st.metric("Revenue at risk", fmt_inr(metrics.get("revenue_at_risk_paise", 0)))
     with k3:
-        st.metric("Amount Recovered", fmt_inr(metrics.get("recovered_paise", 0)))
+        st.metric("Recovered (simulated)", fmt_inr(metrics.get("recovered_paise", 0)))
     with k4:
         rate = metrics.get("recovery_rate", 0) * 100
-        st.metric("Recovery Rate", f"{rate:.1f}%")
+        st.metric("Recovery rate", f"{rate:.1f}%")
 
     st.markdown("---")
 
     chart_col1, chart_col2, chart_col3 = st.columns(3)
 
     with chart_col1:
-        st.markdown("#### Decision Distribution")
+        st.markdown("#### Decisions")
         dec_counts = metrics.get("decision_counts", {})
         if dec_counts:
-            fig = px.pie(
-                values=list(dec_counts.values()),
-                names=list(dec_counts.keys()),
-                color=list(dec_counts.keys()),
+            counts = sorted(dec_counts.items(), key=lambda item: item[1])
+            fig = px.bar(
+                x=[n for _, n in counts],
+                y=[name for name, _ in counts],
+                color=[name for name, _ in counts],
                 color_discrete_map=DECISION_COLORS,
-                hole=0.45,
+                orientation="h",
+                text=[n for _, n in counts],
+                labels={"x": "Payments", "y": ""},
             )
-            fig.update_traces(textinfo="label+percent", textfont_size=11)
             fig.update_layout(
                 **PLOTLY_DARK,
                 showlegend=False,
                 margin=dict(l=10, r=10, t=10, b=10),
                 height=260,
+                xaxis=dict(gridcolor="#21262d"),
             )
             st.plotly_chart(fig, use_container_width=True)
         else:
             st.info("No decisions recorded yet.")
 
     with chart_col2:
-        st.markdown("#### Recovery Rate by Decline Type")
+        st.markdown("#### Recovery by decline type")
         rbt = metrics.get("recovery_by_type", [])
         if rbt:
             rbt_df = pd.DataFrame(rbt)
@@ -377,37 +353,24 @@ with tab1:
             st.info("No recovery data yet.")
 
     with chart_col3:
-        st.markdown("#### Cumulative Recovered (₹)")
-        if not df.empty and "executed_at" in df.columns:
-            df_success = df[df["outcome"] == "success"].copy()
-            if not df_success.empty:
-                df_success["executed_at"] = pd.to_datetime(df_success["executed_at"], format="ISO8601", utc=True)
-                df_success = df_success.sort_values("executed_at")
-                df_success["amount_inr"] = df_success["amount"] / 100
-                df_success["cumulative"] = df_success["amount_inr"].cumsum()
-
-                fig = go.Figure()
-                fig.add_trace(go.Scatter(
-                    x=df_success["executed_at"],
-                    y=df_success["cumulative"],
-                    mode="lines+markers",
-                    line=dict(color="#3fb950", width=2.5),
-                    marker=dict(size=6),
-                    fill="tozeroy",
-                    fillcolor="rgba(63,185,80,0.15)",
-                ))
-                fig.update_layout(
-                    **PLOTLY_DARK,
-                    xaxis=dict(gridcolor="#21262d"),
-                    yaxis=dict(gridcolor="#21262d", title="₹ Recovered"),
-                    margin=dict(l=10, r=10, t=10, b=10),
-                    height=260,
-                )
-                st.plotly_chart(fig, use_container_width=True)
-            else:
-                st.info("No successful recoveries yet. Use the Sandbox to simulate recovery!")
+        st.markdown("#### Recovered by decline code")
+        recovered = df[df["outcome"] == "success"] if not df.empty else df
+        if not recovered.empty:
+            by_code = (recovered.groupby("error_code")["amount"].sum() / 100).sort_values().reset_index()
+            fig = px.bar(
+                by_code, x="amount", y="error_code", orientation="h",
+                labels={"amount": "₹ recovered", "error_code": ""},
+            )
+            fig.update_traces(marker_color="#3fb950")
+            fig.update_layout(
+                **PLOTLY_DARK,
+                margin=dict(l=10, r=10, t=10, b=10),
+                height=260,
+                xaxis=dict(gridcolor="#21262d"),
+            )
+            st.plotly_chart(fig, use_container_width=True)
         else:
-            st.info("No data yet.")
+            st.info("No recoveries yet. Use the Sandbox to simulate one.")
 
     st.markdown("---")
 
@@ -416,17 +379,16 @@ with tab1:
         inv_passed = batch.get("invariant_check_passed", True)
         if inv_passed:
             st.markdown(
-                '<div class="invariant-pass">INVARIANT ENFORCED: 0 hard-decline events received a retry action. '
-                'Audit log confirms complete adherence to policy.</div>',
+                '<div class="invariant-pass">Latest batch run: no hard decline was retried.</div>',
                 unsafe_allow_html=True,
             )
         else:
             st.markdown(
-                '<div class="invariant-fail">INVARIANT VIOLATION: Hard decline retry detected! Check logs immediately.</div>',
+                '<div class="invariant-fail">Latest batch run: a hard decline was retried. Check the audit trail.</div>',
                 unsafe_allow_html=True,
             )
 
-    st.markdown("### Live Event Audit Trail")
+    st.markdown("### Audit trail")
     if not df.empty:
         filter_col1, filter_col2, filter_col3 = st.columns(3)
         with filter_col1:
@@ -469,7 +431,7 @@ with tab1:
 
         st.dataframe(table_df, use_container_width=True, height=350)
     else:
-        st.info("No events in database. Use Tab 2 (Interactive Sandbox) or run scripts/batch_runner.py.")
+        st.info("No events in database. Use the Sandbox tab or run scripts/batch_runner.py.")
 
     if batch:
         with st.expander("Latest Batch Runner Diagnostics", expanded=False):
@@ -480,10 +442,10 @@ with tab1:
 # TAB 2: Interactive Sandbox
 # =============================================================================
 with tab2:
-    st.markdown("### Interactive Payment Recovery Simulator")
+    st.markdown("### Sandbox")
     st.markdown(
-        "Inject any custom subscription payment failure into the live ReCova pipeline. "
-        "Inspect the step-by-step decision chain in real time, and simulate customer settlement!"
+        "Create a failed payment and see what the pipeline does with it, step by step. "
+        "Nothing is sent to a real gateway or customer."
     )
 
     s_col1, s_col2 = st.columns(2)
@@ -510,17 +472,19 @@ with tab2:
         btn_run = st.button("Run Through ReCova Pipeline", type="primary", use_container_width=True)
 
     with s_col2:
-        st.markdown("#### 2. Real-time Pipeline Execution Trace")
+        st.markdown("#### 2. What the pipeline did")
         if btn_run:
             sim_payment_id = f"pay_sim_{uuid.uuid4().hex[:10]}"
             sim_event_id = f"evt_sim_{uuid.uuid4().hex[:10]}"
             amount_paise = int(sim_amount_inr * 100)
+            # A fresh subscription per run, so earlier runs do not add to the retry count.
+            run_sub = f"{sim_sub}_{uuid.uuid4().hex[:6]}"
 
             # Insert synthetic event with specified age
             raw_event = {
                 "event_id": sim_event_id,
                 "payment_id": sim_payment_id,
-                "subscription_id": sim_sub,
+                "subscription_id": run_sub,
                 "customer_id": sim_customer,
                 "amount": amount_paise,
                 "currency": "INR",
@@ -540,15 +504,24 @@ with tab2:
                 with db.get_connection() as conn:
                     conn.execute("UPDATE payment_events SET created_at = ? WHERE id = ?", (backdate.strftime("%Y-%m-%d %H:%M:%S"), created_row_id))
 
-            # If prior retries requested, insert mock prior actions
+            # Earlier retries belong to an earlier attempt on this same subscription.
             if sim_prior_retries > 0 and created_row_id:
-                with db.get_connection() as conn:
-                    for r_idx in range(sim_prior_retries):
-                        conn.execute("""
-                            INSERT INTO actions_log (decision_id, action_type, outcome, outcome_detail)
-                            SELECT d.id, 'retry_scheduled', 'api_error', 'prior retry attempt'
-                            FROM decisions d LIMIT 1
-                        """)
+                prior_id = db.insert_payment_event(
+                    {**raw_event, "event_id": f"{sim_event_id}_prior", "status": "prior_attempt"}
+                )
+                prior_class = db.insert_classification({
+                    "payment_event_id": prior_id, "error_code": selected_error, "classification": "soft",
+                    "confidence": 1.0, "reason": "sandbox history", "lookup_source": "sandbox",
+                })
+                prior_decision = db.insert_decision({
+                    "classification_id": prior_class, "decision": "retry_scheduled", "retry_at": None,
+                    "rule_triggered": "sandbox_history", "rule_explanation": "Earlier retry set up in the Sandbox",
+                })
+                for _ in range(sim_prior_retries):
+                    db.insert_action_log({
+                        "decision_id": prior_decision, "action_type": "retry_scheduled",
+                        "outcome": "failure", "outcome_detail": "earlier retry set up in the Sandbox",
+                    })
 
             # Run through pipeline
             result = process_failed_payment(created_row_id)
@@ -557,13 +530,13 @@ with tab2:
 
             st.session_state["last_sim_event_id"] = created_row_id
             st.session_state["last_sim_payment_id"] = sim_payment_id
-            st.session_state["last_sim_sub_id"] = sim_sub
+            st.session_state["last_sim_sub_id"] = run_sub
             st.session_state["last_sim_amount"] = amount_paise
 
             # Step 1: Ingestion
             st.markdown(f"""
             <div class="sandbox-step">
-                <div class="sandbox-step-title">Step 1: Ingested & Validated</div>
+                <div class="sandbox-step-title">Step 1: Event stored</div>
                 <b>Payment ID:</b> <code>{sim_payment_id}</code> | <b>Event ID:</b> {created_row_id}<br/>
                 <b>Amount:</b> ₹{sim_amount_inr:,.0f} | <b>Reported Error:</b> <code>{selected_error}</code>
             </div>
@@ -576,7 +549,7 @@ with tab2:
             tag_class = "tag-hard" if cls_val == "hard" else "tag-soft"
             st.markdown(f"""
             <div class="sandbox-step">
-                <div class="sandbox-step-title">Step 2: Classification Layer</div>
+                <div class="sandbox-step-title">Step 2: Classification</div>
                 <span class="tag {tag_class}">{cls_val.upper()} DECLINE</span> &nbsp;
                 <b>Confidence:</b> {conf * 100:.0f}% &nbsp; <b>Lookup Source:</b> <code>{src}</code><br/>
                 <small style="color:#8b949e">{cls_row.get('reason', '')}</small>
@@ -589,7 +562,7 @@ with tab2:
             expl = dec_row.get("rule_explanation", "")
             st.markdown(f"""
             <div class="sandbox-step">
-                <div class="sandbox-step-title">Step 3: Decision Engine (Deterministic Rules)</div>
+                <div class="sandbox-step-title">Step 3: Decision</div>
                 <b>Decision:</b> <code>{dec_val}</code><br/>
                 <b>Triggered Rule:</b> <code>{rule_trig}</code><br/>
                 <span style="color:#3fb950">{expl}</span>
@@ -599,8 +572,8 @@ with tab2:
             # Step 4: Execution
             st.markdown(f"""
             <div class="sandbox-step">
-                <div class="sandbox-step-title">Step 4: Execution Layer</div>
-                Action logged to audit trail (Row ID #{result.action_log_id}). Full idempotency verified.
+                <div class="sandbox-step-title">Step 4: Action</div>
+                Logged to the audit trail as action #{result.action_log_id}.
             </div>
             """, unsafe_allow_html=True)
 
@@ -610,8 +583,8 @@ with tab2:
             st.info("Select parameters on the left and click 'Run Through ReCova Pipeline' to see the trace.")
 
     st.markdown("---")
-    st.markdown("#### 3. Closed-Loop Recovery Settlement")
-    st.caption("When a customer clicks the recovery payment link or updates their card, close the loop to record recovery.")
+    st.markdown("#### 3. Mark a payment as recovered")
+    st.caption("Simulates the customer paying after a reminder.")
 
     rec_c1, rec_c2 = st.columns([2, 1])
     with rec_c1:
@@ -626,10 +599,10 @@ with tab2:
         if st.button("Simulate Customer Payment (Mark Recovered)", type="secondary", use_container_width=True):
             updated_id = db.record_recovery(
                 event_id=settle_event_id,
-                detail="Customer clicked recovery link & settled payment via generic gateway",
+                detail="Customer payment simulated in the Sandbox",
             )
             if updated_id:
-                st.success(f"Event #{settle_event_id} marked as RECOVERED! Revenue credited to metrics.")
+                st.success(f"Event #{settle_event_id} marked as recovered.")
                 st.cache_data.clear()
             else:
                 st.warning(f"Could not find pending action for Event #{settle_event_id} (may already be recovered or not found).")
@@ -639,83 +612,36 @@ with tab2:
 # TAB 3: Dunning & Notification Center
 # =============================================================================
 with tab3:
-    st.markdown("### Customer Dunning & Communications Center")
-    st.markdown("Preview the omnichannel recovery communications dispatched automatically by ReCova.")
-
-    notif_type = st.radio("Select Channel / Template", ["Email Notification", "SMS / WhatsApp Message", "CRM Escalation Ticket (Zendesk)"], horizontal=True)
-
-    if notif_type == "Email Notification":
-        st.markdown("""
-        <div class="email-mockup">
-            <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #e1e4e8;padding-bottom:12px;margin-bottom:16px;">
-                <span style="font-weight:700;font-size:1.2rem;color:#0969da;">Acme Cloud &bull; ReCova</span>
-                <span style="background:#fff8c5;color:#9a6700;font-size:0.75rem;padding:3px 8px;border-radius:12px;font-weight:600;">Action Required</span>
-            </div>
-            <h3 style="color:#1f2328;margin-top:0;">Payment failed for your subscription</h3>
-            <p style="color:#57606a;line-height:1.6;">
-                Hi <b>Rahul Verma</b>,<br/>
-                We were unable to process your recurring monthly subscription payment of <b>₹999.00</b> on your card ending in <b>**0002</b>.
-            </p>
-            <p style="color:#57606a;line-height:1.6;">
-                <b>Reason:</b> Your bank declined the transaction (<code>Card Expired / Insufficient Funds</code>).
-                Your subscription remains active for the next <b>72 hours</b> while we hold your service.
-            </p>
-            <div style="text-align:center;margin:1.5rem 0;">
-                <a class="email-btn" href="#">Update Card & Settle ₹999.00 &rarr;</a>
-                <div style="font-size:0.8rem;color:#8c959f;margin-top:0.4rem;">Secured by generic gateway Payments &bull; 256-bit SSL</div>
-            </div>
-            <p style="font-size:0.85rem;color:#8c959f;border-top:1px solid #e1e4e8;padding-top:12px;">
-                Automatic retry schedule: Next attempt scheduled in 24 hours. To prevent service disruption, please verify your payment method.
-            </p>
-        </div>
-        """, unsafe_allow_html=True)
-
-    elif notif_type == "SMS / WhatsApp Message":
-        st.markdown("""
-        <div style="max-width:450px;margin:0 auto;background:#1a2332;border:1px solid #30363d;border-radius:16px;padding:1.5rem;">
-            <div style="color:#3fb950;font-weight:700;margin-bottom:0.5rem;">WhatsApp / SMS Notification</div>
-            <div style="background:#0d1117;border-radius:12px;padding:1rem;color:#e6edf3;font-size:0.9rem;line-height:1.5;">
-                <b>Acme Cloud Alert</b>: Your monthly subscription payment of <b>₹999</b> could not be completed.<br/><br/>
-                Tap here to verify your payment method and avoid suspension:<br/>
-                <span style="color:#58a6ff;">https://pay.example.test/rcv/sub_999_recova</span><br/><br/>
-                <small style="color:#8b949e">Reply STOP to unsubscribe.</small>
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
-
+    st.markdown("### Customer messages")
+    st.markdown(
+        "These are the project's built-in message templates. In LLM modes the model drafts the text, and the "
+        "template is used if the draft fails the same checks shown below. Nothing is sent."
+    )
+    m1, m2, m3 = st.columns(3)
+    with m1:
+        channel = st.radio("Channel", list(LIMITS), horizontal=True)
+    with m2:
+        segment = st.selectbox("Customer segment", ["standard", "high_value", "at_risk"])
+    with m3:
+        first_name = st.text_input("First name", value="Asha", max_chars=40)
+    message = template_message(channel, first_name, segment)
+    st.markdown(f'<div class="message-box">{html.escape(message)}</div>', unsafe_allow_html=True)
+    st.caption(f"{len(message)} of {LIMITS[channel]} characters. {{{{PAYMENT_LINK}}}} is filled in when a message is sent.")
+    problems = validate_message(channel, message)
+    if problems:
+        st.error("Checks failed: " + "; ".join(problems))
     else:
-        st.markdown("""
-        <div class="ticket-box">
-            <b>ZENDESK / FRESHDESK REVENUE CONCIERGE ESCALATION TICKET #RCV-8821</b><br/>
-            <b>Priority:</b> HIGH &bull; <b>Status:</b> OPEN &bull; <b>Assigned Group:</b> Retention Concierge<br/>
-            --------------------------------------------------------------------------------<br/>
-            <b>Customer:</b> Karan Mehta (cust_recova_004)<br/>
-            <b>Subscription ID:</b> sub_recova_004 &bull; <b>Plan:</b> ReCova Pro Monthly (₹999.00)<br/>
-            <b>Customer LTV:</b> ₹11,988.00 (12 billing cycles)<br/>
-            <b>Rule Triggered:</b> <code>rule_4_soft_max_retries_escalate</code><br/>
-            <b>Attempts Exhausted:</b> 3 retries failed (insufficient_funds)<br/>
-            <b>Intervention Prescribed:</b> Promise-to-Pay Concierge Phone Call / Custom Settlement Link<br/>
-            --------------------------------------------------------------------------------<br/>
-            <b>Audit Log Payload:</b><br/>
-            {<br/>
-            &nbsp;&nbsp;"ticket_type": "promise_to_pay_escalation",<br/>
-            &nbsp;&nbsp;"customer_id": "cust_recova_004",<br/>
-            &nbsp;&nbsp;"amount_paise": 99900,<br/>
-            &nbsp;&nbsp;"prior_retries": 3,<br/>
-            &nbsp;&nbsp;"recommended_action": "offer_grace_period_or_upi_mandate"<br/>
-            }
-        </div>
-        """, unsafe_allow_html=True)
+        st.success("Checks passed: length, payment link, no invented offers, no legal threats, no sensitive data.")
 
 
 # =============================================================================
 # TAB 4: Rules Explorer & Policy Matrix
 # =============================================================================
 with tab4:
-    st.markdown("### Deterministic Rules Explorer & Policy Matrix")
+    st.markdown("### Rules")
     st.markdown(
-        "ReCova evaluates recovery rules in strict top-to-bottom priority. "
-        "The first rule whose conditions match is executed. Every decision is 100% reproducible with written justification."
+        "Rules are checked from top to bottom and the first match wins. In the LLM modes this is the fallback; "
+        "in rules mode it is the decision."
     )
 
     rules_summary = db.get_rules_summary()
@@ -727,7 +653,7 @@ with tab4:
             "Condition": f"Payment age > {NO_CONTACT_AFTER_DAYS} days",
             "Action": "stop",
             "Triggers": next((r["trigger_count"] for r in rules_summary if r["rule"] == "rule_1_stale_stop"), 0),
-            "Rationale": "Policy beats recovery. Chasing debts older than 14 days causes negative brand friction.",
+            "Rationale": "The payment is too old to keep contacting the customer.",
         },
         {
             "Priority": 2,
@@ -735,7 +661,7 @@ with tab4:
             "Condition": "Hard decline + permanent block (blacklisted, lost, stolen, pickup)",
             "Action": "stop",
             "Triggers": next((r["trigger_count"] for r in rules_summary if r["rule"] == "rule_2_hard_permanent_stop"), 0),
-            "Rationale": "Card is physically or legally unusable; re-attempting is futile and incurs network penalties.",
+            "Rationale": "The card can never work again, so a retry is pointless.",
         },
         {
             "Priority": 3,
@@ -743,7 +669,7 @@ with tab4:
             "Condition": "Hard decline + user-fixable code (card expired, do_not_honor)",
             "Action": "send_reminder",
             "Triggers": next((r["trigger_count"] for r in rules_summary if r["rule"] == "rule_3_hard_other_remind"), 0),
-            "Rationale": "Requires user to update card details; automated retry will fail.",
+            "Rationale": "The customer has to act before another attempt can work.",
         },
         {
             "Priority": 4,
@@ -751,7 +677,7 @@ with tab4:
             "Condition": f"Soft decline + retry_count ≥ {MAX_RETRIES}",
             "Action": "escalate_promise_to_pay",
             "Triggers": next((r["trigger_count"] for r in rules_summary if r["rule"] == "rule_4_soft_max_retries_escalate"), 0),
-            "Rationale": "Automated retries exhausted. Human intervention (concierge/dunning) needed to prevent churn.",
+            "Rationale": "Retries are used up, so a person takes over.",
         },
         {
             "Priority": 5,
@@ -759,7 +685,7 @@ with tab4:
             "Condition": f"Soft decline + retry_count = 0 + amount ≤ ₹{LOW_RISK_RETRY_THRESHOLD_PAISE/100:.0f}",
             "Action": "retry_now",
             "Triggers": next((r["trigger_count"] for r in rules_summary if r["rule"] == "rule_5_soft_low_amount_retry_now"), 0),
-            "Rationale": "Low-risk immediate retry for small tickets. High probability of immediate recovery.",
+            "Rationale": "A small first retry costs little.",
         },
         {
             "Priority": 6,
@@ -767,7 +693,7 @@ with tab4:
             "Condition": f"Soft decline + retry_count < {MAX_RETRIES}",
             "Action": "retry_scheduled",
             "Triggers": next((r["trigger_count"] for r in rules_summary if r["rule"] == "rule_6_soft_retry_scheduled"), 0),
-            "Rationale": f"Transient error; exponential backoff schedule: {RETRY_BACKOFF_HOURS} hours.",
+            "Rationale": f"Temporary error; waits {RETRY_BACKOFF_HOURS} hours between attempts.",
         },
     ]
 
@@ -779,9 +705,9 @@ with tab4:
             "Priority": st.column_config.NumberColumn("Priority", width="small"),
             "Rule Name": st.column_config.TextColumn("Rule Name", width="medium"),
             "Condition": st.column_config.TextColumn("Condition", width="large"),
-            "Action": st.column_config.TextColumn("Action Prescribed", width="medium"),
-            "Triggers": st.column_config.NumberColumn("Live Triggers", width="small"),
-            "Rationale": st.column_config.TextColumn("Architectural Rationale", width="large"),
+            "Action": st.column_config.TextColumn("Action", width="medium"),
+            "Triggers": st.column_config.NumberColumn("Times used", width="small"),
+            "Rationale": st.column_config.TextColumn("Why", width="large"),
         },
     )
 
@@ -790,10 +716,9 @@ with tab4:
 # TAB 5: Export & Compliance Center
 # =============================================================================
 with tab5:
-    st.markdown("### Export & Audit Trail Compliance Center")
+    st.markdown("### Export")
     st.markdown(
-        "Download complete forensic audit records of all events, classifications, rules triggered, "
-        "and execution payloads for compliance, financial reconciliation, and SOC2 audits."
+        "Download the latest events with their classification, decision and outcome (up to 500 rows)."
     )
 
     if not df.empty:
@@ -823,7 +748,7 @@ with tab5:
                 mime="application/json",
                 use_container_width=True,
             )
-            st.caption("Contains full JSON payloads and foreign-key references.")
+            st.caption("The same records as JSON.")
 
         st.markdown("---")
         st.markdown("#### Raw Event Inspection")
@@ -834,17 +759,69 @@ with tab5:
 
 with tab6:
     st.subheader("Agent Trace")
+    st.markdown("What the agent looked up, what it proposed, and what the guard did with it.")
     with db.get_connection() as conn:
         # Streamlit deep-copies widget options, which sqlite3.Row does not support.
-        decisions = [dict(r) for r in conn.execute("SELECT id, decision, decision_source FROM decisions ORDER BY id DESC LIMIT 200")]
+        decisions = [dict(r) for r in conn.execute(
+            """SELECT d.id, d.final_decision, d.decision, d.decision_source, p.error_code, p.amount
+               FROM decisions d JOIN classifications c ON c.id = d.classification_id
+               JOIN payment_events p ON p.id = c.payment_event_id
+               WHERE p.status = 'failed' ORDER BY d.id DESC LIMIT 200""")]
     if decisions:
-        selected = st.selectbox("Decision", decisions, format_func=lambda r: f"#{r['id']} · {r['decision']} · {r['decision_source']}")
+        selected = st.selectbox(
+            "Decision", decisions,
+            format_func=lambda r: f"#{r['id']} · {r['error_code']} · ₹{(r['amount'] or 0) / 100:,.0f} · "
+                                  f"{r['final_decision'] or r['decision']} ({r['decision_source']})")
         with db.get_connection() as conn:
             row = conn.execute("SELECT * FROM decisions WHERE id=?", (selected["id"],)).fetchone()
             steps = conn.execute("SELECT step,tool,args_json,result_json FROM agent_trace WHERE decision_id=? ORDER BY step", (selected["id"],)).fetchall()
-        st.write({"rule_decision": row["rule_decision"], "llm_decision": row["llm_decision"], "final_decision": row["final_decision"], "decision_source": row["decision_source"]})
-        st.dataframe(pd.DataFrame([{"step": x["step"], "tool": x["tool"], "args": x["args_json"], "result": x["result_json"]} for x in steps]), use_container_width=True)
-        st.write({"guard_violations": json.loads(row["guard_violations_json"] or "[]"), "repairs": json.loads(row["guard_repair_json"] or "null"), "overridden": row["decision_source"] == "guard_override", "citations_valid": row["citation_valid"], "citations_total": row["citation_total"]})
+            call = conn.execute(
+                """SELECT l.provider, l.model, l.tokens_in, l.tokens_out, l.latency_ms, l.output_json
+                   FROM llm_calls l JOIN classifications c ON c.payment_event_id = l.event_id
+                   WHERE c.id = ? AND l.purpose = 'intervention_advisor' AND l.validated = 1
+                   ORDER BY l.id DESC LIMIT 1""", (row["classification_id"],)).fetchone()
+        violations = json.loads(row["guard_violations_json"] or "[]")
+        repair = json.loads(row["guard_repair_json"] or "null")
+        t1, t2, t3 = st.columns(3)
+        t1.metric("Rules would do", row["rule_decision"] or "none")
+        t2.metric("Agent proposed", row["llm_decision"] or "not used")
+        t3.metric("Final action", row["final_decision"] or row["decision"])
+
+        llm_failed = any(v.startswith("LLM unavailable") for v in violations)
+        if llm_failed:
+            st.warning("The LLM could not be reached, so the rules decided.")
+        elif row["decision_source"] == "guard_override":
+            st.error("The guard overrode the proposal: " + "; ".join(violations))
+        elif repair:
+            when = datetime.fromisoformat(repair["repaired_timestamp"]).strftime("%d %b %Y, %H:%M UTC")
+            st.warning(f"The guard moved the action to {when}: " + "; ".join(repair["reason"]))
+        elif row["llm_decision"]:
+            st.success("The guard allowed the proposal unchanged.")
+
+        if call:
+            if call["provider"] == "mock":
+                st.error("Mock provider: a scripted stand-in, not a real LLM.")
+            try:
+                answer = json.loads(call["output_json"] or "{}")
+            except json.JSONDecodeError:
+                answer = {}
+            st.markdown("#### Agent's reason")
+            st.markdown(f'<div class="message-box">{html.escape(str(answer.get("rationale", "No reason recorded.")))}</div>', unsafe_allow_html=True)
+            cited = ", ".join(answer.get("policy_citations") or []) or "none"
+            st.caption(
+                f"{call['model']} · {call['tokens_in']:,} tokens in, {call['tokens_out']:,} out · "
+                f"{call['latency_ms'] / 1000:.1f} s · policy clauses cited: {cited} "
+                f"({row['citation_valid'] or 0} of {row['citation_total'] or 0} exist)")
+        if steps:
+            st.markdown("#### Tools the agent used")
+            for x in steps:
+                with st.expander(f"{x['step']}. {x['tool']}", expanded=False):
+                    st.caption("Input")
+                    st.json(json.loads(x["args_json"] or "{}"))
+                    st.caption("Result")
+                    st.json(json.loads(x["result_json"] or "{}"))
+        elif not llm_failed:
+            st.info("This decision came from the rules alone. Set DECISION_MODE=hybrid to use the agent.")
     else:
         st.info("No decisions are recorded yet.")
 
@@ -854,15 +831,20 @@ with tab7:
     if not result_files:
         st.info("No evaluation results found. Run the offline mock evaluation to create eval/results/<timestamp>/results.json.")
     else:
-        result_path = st.selectbox("Result file", result_files, format_func=str)
+        result_path = st.selectbox("Result file", result_files, format_func=lambda p: p.parent.name)
         result_data = json.loads(result_path.read_text(encoding="utf-8"))
-        if result_data.get("metadata", {}).get("provider") == "mock":
+        meta = result_data.get("metadata", {})
+        if meta.get("provider") == "mock":
             st.error("PLUMBING CHECK ONLY - mock provider, not LLM performance.")
-        st.json(result_data.get("metadata", {}))
+        if meta.get("partial"):
+            st.warning("Unfinished run: systems cover different numbers of cases, so do not compare them yet.")
+        seeds = meta.get("seeds") or []
+        st.caption(
+            f"Model: {meta.get('model', 'unknown')} · {meta.get('n_per_seed', '?')} cases for each of "
+            f"{len(seeds)} seed(s) · commit {str(meta.get('git_commit', 'unknown'))[:7]} · simulated data")
         if result_data.get("metrics"):
-            system_rows = [{"system": name, **values} for name, values in result_data["metrics"].items()]
-            normalized = pd.json_normalize(system_rows)
-            st.dataframe(normalized, use_container_width=True)
+            names = list(result_data["metrics"])
+            normalized = pd.DataFrame(list(result_data["metrics"].values()), index=pd.Index(names, name="system"))
             # Only rates share a scale; summing them with paise totals would be meaningless.
             rates = {
                 "recovery_rate": "Raw recovery",
@@ -871,8 +853,34 @@ with tab7:
             }
             shown = [name for name in rates if name in normalized.columns]
             if shown:
-                chart = normalized.set_index("system")[shown].rename(columns=rates)
-                st.bar_chart(chart, stack=False, y_label="Rate (0 to 1)")
+                summary = (normalized[shown] * 100).round(1).rename(columns={k: f"{v} (%)" for k, v in rates.items()})
+                if "recovered_cases" in normalized.columns:
+                    summary["Recovered cases"] = normalized["recovered_cases"]
+                st.dataframe(summary, use_container_width=True)
+                chart = (normalized[shown] * 100).rename(columns=rates)
+                st.bar_chart(chart, stack=False, y_label="Percent")
+                st.caption(
+                    "Recovery is weighted by payment amount. Compliant recovery counts only cases where every action "
+                    "stayed within the guard's limits.")
+            comparisons = []
+            for system, pairs in (result_data.get("paired_vs_rules") or {}).items():
+                for label, pair in pairs.items():
+                    low, high = (pair.get("compliant_recovery_ci95") or [None, None])[:2]
+                    diff = pair.get("compliant_recovery_difference_mean")
+                    if diff is None or low is None:
+                        continue
+                    comparisons.append({
+                        "Comparison": f"{system} minus {label.split('vs_', 1)[-1]}",
+                        "Difference (points)": round(diff * 100, 1),
+                        "95% interval": f"{low * 100:.1f} to {high * 100:.1f}",
+                        "Reading": "Could be chance" if low <= 0 <= high else ("Better" if low > 0 else "Worse"),
+                    })
+            if comparisons:
+                st.markdown("#### Compliant recovery, compared on the same cases")
+                st.dataframe(pd.DataFrame(comparisons), use_container_width=True, hide_index=True)
+            with st.expander("All metrics and run details"):
+                st.dataframe(pd.json_normalize([{"system": n, **v} for n, v in result_data["metrics"].items()]), use_container_width=True)
+                st.json(meta)
         sweep_rows = result_data.get("sensitivity", [])
         if sweep_rows:
             st.markdown("#### Guard spacing sensitivity")
@@ -897,7 +905,6 @@ with tab8:
 st.markdown("---")
 st.markdown("""
 <div style="text-align:center;color:#444d56;font-size:0.8rem;padding-bottom:1rem;">
-    ReCova · generic gateway Buildathon · Revenue Recovery Track ·
-    Deterministic rules with an offline simulator
+    ReCova · simulated payments · the LLM proposes, the rules dispose
 </div>
 """, unsafe_allow_html=True)
