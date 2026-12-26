@@ -37,6 +37,15 @@ class BaseProvider:
                       tools: list[Tool] | None) -> tuple[str, int, int, list[dict]]:
         raise NotImplementedError
 
+    def _cache_path(self, prompt_data: dict, messages: list[dict]) -> Path:
+        encoded = json.dumps({**prompt_data, "messages": messages}, sort_keys=True, separators=(",", ":"))
+        return self.cache_dir / f"step-{hashlib.sha256(encoded.encode()).hexdigest()}.json"
+
+    def _cost(self, tokens_in: int, tokens_out: int) -> float:
+        price = _load_prices().get(self.name, {}).get(self.model, {})
+        return (tokens_in * price.get("input_per_million", 0) +
+                tokens_out * price.get("output_per_million", 0)) / 1_000_000
+
     def complete_json(self, system: str, messages: list[dict], schema: type[BaseModel],
                       tools: list[Tool] | None = None, *, purpose: str = "general",
                       event_id: int | None = None) -> Completion:
@@ -45,114 +54,111 @@ class BaseProvider:
                        "schema": schema.model_json_schema()}
         encoded = json.dumps(prompt_data, sort_keys=True, separators=(",", ":"))
         prompt_hash = hashlib.sha256(encoded.encode()).hexdigest()
-        cached_path = self.cache_dir / f"{prompt_hash}.json"
         started = time.perf_counter()
         raw = ""
         tokens_in = tokens_out = 0
         tool_calls: list[dict] = []
         validated = False
         value: BaseModel | None = None
-        if self.cache_enabled and cached_path.exists():
-            entry = json.loads(cached_path.read_text(encoding="utf-8"))
-            value = schema.model_validate(entry["output"])
-            tokens_in, tokens_out = entry.get("tokens_in", 0), entry.get("tokens_out", 0)
-            tool_calls = entry.get("tool_calls", [])
-            validated = True
-            cached = True
-        else:
-            cached = False
-            for attempt in range(3):
-                try:
-                    call_messages = list(messages)
-                    transcript: list[dict] = []
-                    tokens_in = tokens_out = 0
-                    raw = ""
-                    for _step in range(7):
-                        raw, step_in, step_out, returned_calls = self._request_json(
-                            system, call_messages, schema, tools
-                        )
-                        tokens_in += step_in
-                        tokens_out += step_out
-                        if not returned_calls:
-                            break
-                        if not tools:
-                            raise ValueError("Provider requested tools but no tools were supplied")
-                        if len(transcript) + len(returned_calls) > 6:
-                            raise ValueError("Tool budget of six calls exceeded")
-                        tool_results = []
-                        for call in returned_calls:
-                            tool = next((item for item in tools if item.name == call["name"]), None)
-                            if tool is None:
-                                result = {"available": False, "reason": "unknown tool"}
-                                args = call.get("arguments", {})
-                            else:
-                                args = call.get("arguments", {})
-                                if isinstance(args, str):
-                                    args = json.loads(args)
-                                try:
-                                    parsed_args = tool.input_model.model_validate(args)
-                                    result = tool.function(parsed_args)
-                                except (ValidationError, ValueError, TypeError, KeyError) as exc:
-                                    result = {"available": False, "reason": str(exc)}
-                            transcript.append({"name": call["name"], "arguments": args, "result": result})
-                            tool_results.append((call, result))
-                        if self.name == "anthropic":
-                            assistant_blocks = [{"type": "tool_use", "id": call.get("id", f"tool_{i}"),
-                                                 "name": call["name"], "input": call.get("arguments", {})}
-                                                for i, call in enumerate(returned_calls)]
-                            call_messages.append({"role": "assistant", "content": assistant_blocks})
-                            call_messages.append({"role": "user", "content": [
-                                {"type": "tool_result", "tool_use_id": call.get("id", f"tool_{i}"),
-                                 "content": json.dumps(result, default=str)}
-                                for i, (call, result) in enumerate(tool_results)]})
-                        else:
-                            raw_calls = []
-                            for i, call in enumerate(returned_calls):
-                                arguments = call.get("arguments", {})
-                                raw_calls.append({"id": call.get("id", f"tool_{i}"), "type": "function",
-                                                  "function": {"name": call["name"],
-                                                               "arguments": arguments if isinstance(arguments, str)
-                                                               else json.dumps(arguments)}})
-                            call_messages.append({"role": "assistant", "content": None,
-                                                  "tool_calls": raw_calls})
-                            call_messages.extend({"role": "tool", "tool_call_id": call.get("id", f"tool_{i}"),
-                                                  "content": json.dumps(result, default=str)}
-                                                 for i, (call, result) in enumerate(tool_results))
+        cached = False
+        # Every attempt is billed, so tokens accumulate across attempts, including failed ones.
+        for attempt in range(3):
+            try:
+                call_messages = list(messages)
+                transcript: list[dict] = []
+                raw = ""
+                pending: list[tuple[Path, list]] = []
+                all_cached = True
+                for _step in range(7):
+                    # Cache each request, keyed by the conversation so far. Tools always run again, so
+                    # different tool results (ablations, history) can never reuse a stale final answer.
+                    step_path = self._cache_path(prompt_data, call_messages)
+                    if self.cache_enabled and step_path.exists():
+                        reply = json.loads(step_path.read_text(encoding="utf-8"))["reply"]
                     else:
-                        raise ValueError("Tool call step cap of six exceeded")
-                    tool_calls = transcript
-                    parsed = json.loads(raw)
-                    value = schema.model_validate(parsed)
-                    validated = True
-                    break
-                except (json.JSONDecodeError, ValidationError, KeyError, TypeError, ValueError) as exc:
-                    if attempt == 2:
-                        latency_ms = round((time.perf_counter() - started) * 1000)
-                        db.log_llm_call({"event_id": event_id, "purpose": purpose, "provider": self.name,
-                                         "model": self.model, "prompt_hash": prompt_hash,
-                                         "tokens_in": tokens_in, "tokens_out": tokens_out,
-                                         "latency_ms": latency_ms, "cost_usd": 0.0,
-                                         "validated": False, "output_json": raw})
-                        raise LLMOutputError(f"Invalid structured output after 3 attempts: {exc}") from exc
-                except Exception as exc:
+                        all_cached = False
+                        reply = list(self._request_json(system, call_messages, schema, tools))
+                        pending.append((step_path, reply))
+                    raw, step_in, step_out, returned_calls = reply
+                    tokens_in += step_in
+                    tokens_out += step_out
+                    if not returned_calls:
+                        break
+                    if not tools:
+                        raise ValueError("Provider requested tools but no tools were supplied")
+                    if len(transcript) + len(returned_calls) > 6:
+                        raise ValueError("Tool budget of six calls exceeded")
+                    tool_results = []
+                    for call in returned_calls:
+                        tool = next((item for item in tools if item.name == call["name"]), None)
+                        if tool is None:
+                            result = {"available": False, "reason": "unknown tool"}
+                            args = call.get("arguments", {})
+                        else:
+                            args = call.get("arguments", {})
+                            if isinstance(args, str):
+                                args = json.loads(args)
+                            try:
+                                parsed_args = tool.input_model.model_validate(args)
+                                result = tool.function(parsed_args)
+                            except (ValidationError, ValueError, TypeError, KeyError) as exc:
+                                result = {"available": False, "reason": str(exc)}
+                        transcript.append({"name": call["name"], "arguments": args, "result": result})
+                        tool_results.append((call, result))
+                    if self.name == "anthropic":
+                        assistant_blocks = [{"type": "tool_use", "id": call.get("id", f"tool_{i}"),
+                                             "name": call["name"], "input": call.get("arguments", {})}
+                                            for i, call in enumerate(returned_calls)]
+                        call_messages.append({"role": "assistant", "content": assistant_blocks})
+                        call_messages.append({"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": call.get("id", f"tool_{i}"),
+                             "content": json.dumps(result, default=str)}
+                            for i, (call, result) in enumerate(tool_results)]})
+                    else:
+                        raw_calls = []
+                        for i, call in enumerate(returned_calls):
+                            arguments = call.get("arguments", {})
+                            raw_calls.append({"id": call.get("id", f"tool_{i}"), "type": "function",
+                                              "function": {"name": call["name"],
+                                                           "arguments": arguments if isinstance(arguments, str)
+                                                           else json.dumps(arguments)}})
+                        call_messages.append({"role": "assistant", "content": None,
+                                              "tool_calls": raw_calls})
+                        call_messages.extend({"role": "tool", "tool_call_id": call.get("id", f"tool_{i}"),
+                                              "content": json.dumps(result, default=str)}
+                                             for i, (call, result) in enumerate(tool_results))
+                else:
+                    raise ValueError("Tool call step cap of six exceeded")
+                tool_calls = transcript
+                parsed = json.loads(raw)
+                value = schema.model_validate(parsed)
+                validated = True
+                cached = all_cached
+                if self.cache_enabled and pending:
+                    self.cache_dir.mkdir(parents=True, exist_ok=True)
+                    for step_path, reply in pending:
+                        step_path.write_text(json.dumps({"reply": reply}, sort_keys=True), encoding="utf-8")
+                break
+            except (json.JSONDecodeError, ValidationError, KeyError, TypeError, ValueError) as exc:
+                if attempt == 2:
                     latency_ms = round((time.perf_counter() - started) * 1000)
                     db.log_llm_call({"event_id": event_id, "purpose": purpose, "provider": self.name,
                                      "model": self.model, "prompt_hash": prompt_hash,
                                      "tokens_in": tokens_in, "tokens_out": tokens_out,
-                                     "latency_ms": latency_ms, "cost_usd": 0.0,
-                                     "validated": False,
-                                     "output_json": json.dumps({"error": str(exc)})})
-                    raise
-            if self.cache_enabled and value is not None:
-                self.cache_dir.mkdir(parents=True, exist_ok=True)
-                cached_path.write_text(json.dumps({"output": value.model_dump(mode="json"),
-                                                   "tokens_in": tokens_in, "tokens_out": tokens_out,
-                                                   "tool_calls": tool_calls}, sort_keys=True), encoding="utf-8")
+                                     "latency_ms": latency_ms, "cost_usd": self._cost(tokens_in, tokens_out),
+                                     "validated": False, "output_json": raw})
+                    raise LLMOutputError(f"Invalid structured output after 3 attempts: {exc}") from exc
+            except Exception as exc:
+                latency_ms = round((time.perf_counter() - started) * 1000)
+                db.log_llm_call({"event_id": event_id, "purpose": purpose, "provider": self.name,
+                                 "model": self.model, "prompt_hash": prompt_hash,
+                                 "tokens_in": tokens_in, "tokens_out": tokens_out,
+                                 "latency_ms": latency_ms, "cost_usd": self._cost(tokens_in, tokens_out),
+                                 "validated": False,
+                                 "output_json": json.dumps({"error": str(exc)})})
+                raise
         latency_ms = round((time.perf_counter() - started) * 1000)
-        prices = _load_prices()
-        price = prices.get(self.name, {}).get(self.model, {})
-        cost = (tokens_in * price.get("input_per_million", 0) +
-                tokens_out * price.get("output_per_million", 0)) / 1_000_000
+        cost = self._cost(tokens_in, tokens_out)
         output_json = value.model_dump_json() if value is not None else raw
         db.log_llm_call({"event_id": event_id, "purpose": purpose, "provider": self.name,
                          "model": self.model, "prompt_hash": prompt_hash, "tokens_in": tokens_in,
@@ -287,7 +293,7 @@ class OpenAICompatProvider(BaseProvider):
             data = response.json()
         choice = data["choices"][0]["message"]
         calls = [{"id": c.get("id"), "name": c["function"]["name"], "arguments": c["function"]["arguments"]}
-                 for c in choice.get("tool_calls", [])]
+                 for c in choice.get("tool_calls") or []]
         usage = data.get("usage", {})
         return choice.get("content") or "{}", usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0), calls
 
