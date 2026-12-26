@@ -8,6 +8,10 @@ class LLMOutputError(RuntimeError):
     """Provider output could not be parsed and validated after retries."""
 
 
+class LLMQuotaError(RuntimeError):
+    """The provider's rate or daily limit is exhausted; waiting briefly will not help."""
+
+
 @dataclass(frozen=True)
 class Tool:
     name: str

@@ -1,5 +1,6 @@
 """Advisor choice, billing, budget, and interval behaviour that a paid evaluation relies on."""
 import json
+import os
 from datetime import datetime, timezone
 
 import pytest
@@ -176,3 +177,46 @@ def test_classification_score_uses_the_models_answers(monkeypatch):
     assert result["classifier"] == {"accuracy": 1, "macro_f1": 1, "hard_recall": 1}
     assert result["always_soft_baseline"]["accuracy"] == 0.5
     assert result["answer_source"] == {"llm": len(items)}
+
+
+@pytest.fixture
+def restore_env():
+    """Running a case sets process-wide settings such as DECISION_MODE; later tests must not see them."""
+    saved = dict(os.environ)
+    yield
+    os.environ.clear()
+    os.environ.update(saved)
+
+
+def _first_case(code):
+    return next(case for case in cases(90001, 100) if case["error_code"] == code)
+
+
+def _timeline(case, system):
+    return run_eval._run_case(case, system, False, include_timeline=True)["timeline"]
+
+
+def test_reminder_baseline_only_changes_permanent_codes(restore_env, monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    for code in ("insufficient_funds", "network_error", "card_expired", "do_not_honor"):
+        case = _first_case(code)
+        assert _timeline(case, "rules_guarded_reminder") == _timeline(case, "rules_guarded")
+    lost = _first_case("lost_card")
+    assert [step["applied_action"] for step in _timeline(lost, "rules_guarded_reminder")][0] == "send_reminder"
+    assert not any(step["guard_failures"] for step in _timeline(lost, "rules_guarded_reminder"))
+    # The rules engine is back to normal afterwards.
+    assert [step["applied_action"] for step in _timeline(lost, "rules_guarded")] == ["stop"]
+
+
+def test_retry_history_uses_the_simulated_clock(restore_env, monkeypatch):
+    logged = []
+    original = db.insert_action_log
+    monkeypatch.setattr(db, "insert_action_log", lambda data: logged.append(data) or original(data))
+    case = _first_case("insufficient_funds")
+    run_eval._run_case(case, "rules_guarded", False)
+    retries = [row for row in logged if row["action_type"] in {"retry_now", "retry_scheduled"}]
+    assert retries
+    # The agent reads these dates, so wall-clock times would be wrong and would defeat the response cache.
+    assert all(row["executed_at"] > case["timestamp"] for row in retries)
+    assert all(row["executed_at"][:7] in {"2026-12", "2027-01"} for row in retries)
+    assert all(datetime.fromisoformat(row["executed_at"]).tzinfo for row in retries)
