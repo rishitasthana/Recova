@@ -4,7 +4,7 @@
 
 All systems use the identical generated case objects for each seed. Evaluator seeds are restricted in code to **90,000–99,999** and case timestamps to **2026-12-09 through 2026-12-23 UTC**. The Phase 4 model history uses seeds 50,000–59,999 and dates 2020–2023; neither seed nor date range overlaps. A fresh temporary SQLite database is created for every system/seed run and removed when the run finishes. No cumulative development database is used.
 
-The runner evaluates `rules_original` (raw rules), `rules_guarded` (rules through guard repair), LLM only with enforcement disabled but guard validation measured, two hybrid ablations, and full hybrid. `--real` selects a configured provider; default runs use MockProvider. The same cases and environment are supplied to all systems.
+The runner evaluates `rules_original` (raw rules), `rules_guarded` (rules through guard repair), `rules_guarded_reminder` (see the 2026-12-27 revision), LLM only with enforcement disabled but guard validation measured, two hybrid ablations, and full hybrid. `--real` selects a configured provider; default runs use MockProvider. The same cases and environment are supplied to all systems.
 
 Common random numbers use SHA-256 over seed, case ID, attempt, action and delay bucket. The resulting uniform value is compared to the simulated gateway's recovery probability. Thus the same action at the same delay for a case has an identical outcome across systems. Only the evaluator samples outcomes; hidden probabilities are not made available to the decision pipeline.
 
@@ -65,6 +65,17 @@ These changes were made after reviewing the code and mock results. No real-LLM r
 - **Simulated clock:** the recovery-probability tool now takes payment age, day and hour from the simulated time instead of the wall clock.
 
 Known gap, not changed: "Validator pass" counts valid structured outputs, because evaluation sends no dunning messages.
+
+## 2026-12-27 revision, after the first real-LLM run
+
+The first real run (Gemini 3.5 Flash-Lite, seed 90001, N=50) is exploratory. `hybrid` led `rules_guarded` by 6.3 points of compliant recovery, with a 95% interval of -2.6 to 18.3. About 5.5 points came from `lost_card`, where the rules always stop but the agent usually sent a reminder. Two changes followed from seeing that result:
+
+- **New baseline, `rules_guarded_reminder`:** the guarded rules, except that permanent codes get the reminder other hard declines get. It exists only in the evaluator. The rules engine, guard and constants are unchanged, and retries on these codes stay blocked. It separates what the LLM adds from what one extra rule would add. The simulator gives any reminder on a hard decline a fixed 18% chance, and the policy documents describe a stop or specialist path for permanent declines, so this baseline is a comparison, not a recommended policy.
+- **Retry dates:** `get_subscription_history` showed the agent wall-clock times for earlier retries. It now shows simulated times, as it already did for contacts. This also lets a stopped run replay its saved answers exactly. Rules results are unaffected.
+
+**Plan for the next run, fixed before it starts:** seeds 90002, 90003 and 90004, N=100 each, Gemini 3.5 Flash-Lite, systems `rules_original`, `rules_guarded`, `rules_guarded_reminder` and `hybrid`. Seed 90001 is excluded because it suggested the hypothesis. The main comparison is `hybrid` minus `rules_guarded_reminder` in compliant recovery; `hybrid` minus `rules_guarded` is also reported. The result will be reported whichever way it goes, and the size will not be extended because of what it shows.
+
+`data/llm_prices.json` holds Google's paid list price for this model, read from its pricing page on 2026-12-27. The run uses the free tier, so reported costs are what it would cost at paid prices.
 
 ## Attributable compromise
 
