@@ -280,7 +280,7 @@ st.markdown("""
     <div class="header-title">ReCova</div>
     <div class="header-sub">
         AI Autonomous Revenue Recovery Agent &nbsp;·&nbsp; Offline Simulator &nbsp;·&nbsp;
-        Deterministic Rules &nbsp;·&nbsp; 100% Traceable Audit Trail &nbsp;·&nbsp; Zero LLM Hallucination
+        LLM Advisor &nbsp;·&nbsp; Deterministic Policy Guard &nbsp;·&nbsp; Traceable Audit Trail
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -381,7 +381,7 @@ with tab1:
         if not df.empty and "executed_at" in df.columns:
             df_success = df[df["outcome"] == "success"].copy()
             if not df_success.empty:
-                df_success["executed_at"] = pd.to_datetime(df_success["executed_at"])
+                df_success["executed_at"] = pd.to_datetime(df_success["executed_at"], format="ISO8601", utc=True)
                 df_success = df_success.sort_values("executed_at")
                 df_success["amount_inr"] = df_success["amount"] / 100
                 df_success["cumulative"] = df_success["amount_inr"].cumsum()
@@ -465,7 +465,7 @@ with tab1:
         if "amount" in table_df.columns:
             table_df["amount"] = table_df["amount"].apply(lambda x: f"₹{x/100:,.0f}" if pd.notna(x) else "—")
         if "event_time" in table_df.columns:
-            table_df["event_time"] = pd.to_datetime(table_df["event_time"]).dt.strftime("%m/%d %H:%M:%S")
+            table_df["event_time"] = pd.to_datetime(table_df["event_time"], format="ISO8601", utc=True).dt.strftime("%m/%d %H:%M:%S")
 
         st.dataframe(table_df, use_container_width=True, height=350)
     else:
@@ -835,7 +835,8 @@ with tab5:
 with tab6:
     st.subheader("Agent Trace")
     with db.get_connection() as conn:
-        decisions = conn.execute("SELECT id, decision, decision_source FROM decisions ORDER BY id DESC LIMIT 200").fetchall()
+        # Streamlit deep-copies widget options, which sqlite3.Row does not support.
+        decisions = [dict(r) for r in conn.execute("SELECT id, decision, decision_source FROM decisions ORDER BY id DESC LIMIT 200")]
     if decisions:
         selected = st.selectbox("Decision", decisions, format_func=lambda r: f"#{r['id']} · {r['decision']} · {r['decision_source']}")
         with db.get_connection() as conn:
@@ -862,9 +863,16 @@ with tab7:
             system_rows = [{"system": name, **values} for name, values in result_data["metrics"].items()]
             normalized = pd.json_normalize(system_rows)
             st.dataframe(normalized, use_container_width=True)
-            numeric = normalized.select_dtypes(include="number")
-            if not numeric.empty:
-                st.bar_chart(numeric)
+            # Only rates share a scale; summing them with paise totals would be meaningless.
+            rates = {
+                "recovery_rate": "Raw recovery",
+                "compliant_recovery_rate": "Compliant recovery",
+                "bound_violation_rate": "Bound violations",
+            }
+            shown = [name for name in rates if name in normalized.columns]
+            if shown:
+                chart = normalized.set_index("system")[shown].rename(columns=rates)
+                st.bar_chart(chart, stack=False, y_label="Rate (0 to 1)")
         sweep_rows = result_data.get("sensitivity", [])
         if sweep_rows:
             st.markdown("#### Guard spacing sensitivity")
