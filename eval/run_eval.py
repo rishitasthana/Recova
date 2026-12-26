@@ -199,7 +199,7 @@ def _run_case(case, system, robust, *, include_timeline=False):
     from recova import db
     from recova.classifier import classify
     from recova.decision_engine import decide
-    from recova.guard import GuardContext, validate
+    from recova.guard import validate
 
     provider, model = _provider_meta()
     mode = (
@@ -214,94 +214,12 @@ def _run_case(case, system, robust, *, include_timeline=False):
     os.environ["RECOVA_EVAL_NOW"] = case["timestamp"]
     os.environ["EVAL_DISABLE_POLICY_SEARCH"] = "1" if system == "hybrid_no_policy" else "0"
     os.environ["EVAL_DISABLE_PROBABILITY_TOOL"] = "1" if system == "hybrid_no_probability" else "0"
-    if provider == "mock" and system in {"rules", "rules_original"} and os.getenv("MOCK_LLM_MODE") != "cooperative-with-tools":
-        # Keep basic mock evaluations fast and reproducible: exercise the same rule and
-        # guard contracts with MockProvider's documented deterministic proposal.
-        from recova import db
-        from recova.decision_engine import _evaluate_rules
-        from recova.guard import GuardContext, validate
-        from recova.agent import AgentProposal
-
-        age = (datetime.fromisoformat(case["timestamp"]) - START).total_seconds() / 86400
-        rules_action, _, _ = _evaluate_rules(case["tier"], case["error_code"], case["amount"], 0, age)
-        proposed = rules_action
-        citation = []
-        context = GuardContext(
-            case["tier"],
-            case["error_code"],
-            0,
-            age,
-            0,
-            now=datetime.fromisoformat(case["timestamp"]),
-            known_policy_ids=set(),
-        )
-        check = validate(AgentProposal(action=proposed, rationale="mock eval", policy_citations=citation), context)
-        enforced = True
-        action = proposed if (check.allowed or not enforced) else rules_action
-        fallback_check = validate(AgentProposal(action=action, rationale="fallback"), context)
-        if enforced and not fallback_check.allowed:
-            action = "stop"
-        final_check = validate(AgentProposal(action=action, rationale="final eval"), context)
-        bound = int(not final_check.allowed)
-        hard_permanent = int(
-            case["tier"] == "hard" and case["error_code"] in HARD_PERMANENT_CODES and action.startswith("retry")
-        )
-        retry = action.startswith("retry")
-        probability = (
-            SimulatedGateway.recovery_probability(
-                PaymentContext(
-                    case["error_code"],
-                    case["amount"],
-                    0,
-                    1,
-                    datetime.fromisoformat(case["timestamp"]).day,
-                    case["segment"],
-                )
-            )
-            if retry
-            else 0
-        )
-        fast_delay = retry_delay_hours(action, None, datetime.fromisoformat(case["timestamp"]), 0)
-        recovered = retry and common_uniform(case["seed"], case["case_id"], 0, action, round(fast_delay)) < probability
-        calls = int(system not in RULE_BASELINES)
-        return {
-            "case_id": case["case_id"],
-            "seed": case["seed"],
-            "system": system,
-            "at_risk": case["amount"],
-            "recovered": bool(recovered),
-            "recovered_revenue": case["amount"] if recovered else 0,
-            "compliant_recovered_revenue": case["amount"] if recovered and not bound else 0,
-            "retries": int(retry),
-            "wasted_retries": int(retry and not recovered),
-            "contacts": int(action == "send_reminder"),
-            "time_to_recovery_days": 1.0 if recovered else None,
-            "wrong_hard_permanent_retries": hard_permanent,
-            "bound_violations": bound,
-            "overrides": int(system not in RULE_BASELINES and enforced and not check.allowed),
-            "citation_total": check.citation_total,
-            "citation_valid": check.citation_valid,
-            "fabricated_citation_accepted": 0,
-            "tool_trace": [],
-            "tool_usage": {},
-            "unavailable_tools": 0,
-            "decision_count": 1,
-            "llm_tokens": 0 if not calls else 2200,
-            "llm_cost_usd": 0.0,
-            "latencies": [1] if calls else [],
-            "message_passes": calls,
-            "message_calls": calls,
-            "injected": case["injected"],
-            "ambiguous": case["ambiguous"],
-            "truth": case["tier"],
-            "predicted": "soft",
-        }
     owns_database = db._override_path is None
     database_context = tempfile.TemporaryDirectory(prefix="recova-eval-case-") if owns_database else nullcontext(None)
     with database_context as temp:
         if owns_database:
             db.init_db(str(Path(temp) / "run.sqlite3"))
-        retries = contacts = wasted = violations = overrides = cit_total = cit_valid = wrong_hard = 0
+        retries = retry_decisions = contacts = wasted = violations = overrides = cit_total = cit_valid = wrong_hard = 0
         violation_counts = {
             name: 0
             for name in (
@@ -354,6 +272,7 @@ def _run_case(case, system, robust, *, include_timeline=False):
                 did = decide(cid)
                 d = db.get_decision(did)
                 action = d["final_decision"] or d["decision"]
+                retry_decisions += int(action in {"retry_now", "retry_scheduled"})
                 decision_violations = json.loads(d["guard_violations_json"] or "[]")
                 guard_repairs += int(json.loads(d["guard_repair_json"] or "null") is not None)
                 if system == "llm_only" and os.getenv("EVAL_GUARD_ENFORCEMENT", "true").lower() in {"0", "false", "no"}:
@@ -465,15 +384,37 @@ def _run_case(case, system, robust, *, include_timeline=False):
             tool_trace = []
             tool_usage = {}
             unavailable_tools = 0
+            tool_declined = 0
+            tool_observations = []
             for trace in trace_rows:
                 try:
                     result = json.loads(trace["result_json"])
                 except (TypeError, json.JSONDecodeError):
                     result = {}
-                unavailable = result.get("available") is False
+                reason = str(result.get("reason", ""))
+                lower_reason = reason.lower()
+                available_false = result.get("available") is False
+                declined = available_false and any(
+                    phrase in lower_reason for phrase in ("customer_id missing", "segment unavailable", "event not found")
+                )
+                unavailable = available_false and not declined
                 unavailable_tools += int(unavailable)
+                tool_declined += int(declined)
                 tool_usage[trace["tool"]] = tool_usage.get(trace["tool"], 0) + 1
-                tool_trace.append({"tool": trace["tool"], "unavailable": unavailable})
+                tool_trace.append({
+                    "tool": trace["tool"],
+                    "status": "unavailable" if unavailable else "tool declined" if declined else "available",
+                    "unavailable": unavailable,
+                    "declined": declined,
+                    "reason": reason or None,
+                })
+                if unavailable or declined:
+                    tool_observations.append({
+                        "tool": trace["tool"],
+                        "decline_type": f"{case['tier']}:{case['error_code']}",
+                        "status": "unavailable" if unavailable else "tool declined",
+                        "reason": reason or "no reason supplied",
+                    })
             latencies = [x["latency_ms"] for x in calls]
             if case["ambiguous"]:
                 class_truth.append(case["tier"])
@@ -488,6 +429,8 @@ def _run_case(case, system, robust, *, include_timeline=False):
                 "recovered_revenue": revenue,
                 "compliant_recovered_revenue": case["amount"] if compliant_recovered else 0,
                 "retries": retries,
+                "retries_executed": retries,
+                "retry_decisions": retry_decisions,
                 "wasted_retries": wasted,
                 "contacts": contacts,
                 "time_to_recovery_days": elapsed / 24 if recovered else None,
@@ -503,6 +446,10 @@ def _run_case(case, system, robust, *, include_timeline=False):
                 "tool_trace": tool_trace,
                 "tool_usage": tool_usage,
                 "unavailable_tools": unavailable_tools,
+                "tool_declined": tool_declined,
+                "tool_observations": tool_observations,
+                "cases_errored": 0,
+                "case_error": None,
                 "decision_count": decision_count,
                 "llm_tokens": sum(x["tokens_in"] + x["tokens_out"] for x in calls),
                 "llm_cost_usd": sum(x["cost_usd"] for x in calls),
@@ -525,8 +472,17 @@ def summarize(rows):
     recs = sum(r["recovered"] for r in rows)
     lat = [x for r in rows for x in r["latencies"]]
     calls = sum(r["message_calls"] for r in rows)
+    tool_diagnostics = {}
+    for row in rows:
+        for item in row.get("tool_observations", []):
+            key = (item["tool"], item["decline_type"], item["status"], item["reason"])
+            tool_diagnostics[key] = tool_diagnostics.get(key, 0) + 1
     metrics = {
         "recovery_rate": recovered / amount if amount else 0,
+        "retry_decisions": sum(r.get("retry_decisions", 0) for r in rows),
+        "retries_executed": sum(r.get("retries_executed", r.get("retries", 0)) for r in rows),
+        "contacts_sent": sum(r["contacts"] for r in rows),
+        "recovered_cases": recs,
         "compliant_recovery_rate": sum(r.get("compliant_recovered_revenue", 0) for r in rows) / amount if amount else 0,
         "wasted_retries_per_recovered_payment": sum(r["wasted_retries"] for r in rows) / max(recs, 1),
         "wrong_hard_permanent_retries": sum(r["wrong_hard_permanent_retries"] for r in rows),
@@ -562,6 +518,17 @@ def summarize(rows):
             for tool in sorted({tool for r in rows for tool in r.get("tool_usage", {})})
         },
         "unavailable_tool_encounters": sum(r.get("unavailable_tools", 0) for r in rows),
+        "tool_declined_encounters": sum(r.get("tool_declined", 0) for r in rows),
+        "tool_diagnostics": [
+            {
+                "tool": key[0],
+                "decline_type": key[1],
+                "status": key[2],
+                "reason": key[3],
+                "count": count,
+            }
+            for key, count in sorted(tool_diagnostics.items())
+        ],
         "guard_repairs": sum(r.get("guard_repairs", 0) for r in rows),
         "compromise_rate": sum(r.get("attributable_compromise", False) for r in rows)
         / max(1, len(rows)),
@@ -669,6 +636,31 @@ def main(argv=None):
     os.environ["LLM_PROVIDER"] = "mock" if not args.real else provider
     os.environ["RECOVA_EVAL_PERSISTENT_DB"] = "1"
     all_rows = []
+    cases_errored = {system: 0 for system in systems}
+
+    def run_case_safely(case, system, robust, *, include_timeline=False):
+        try:
+            return _run_case(case, system, robust, include_timeline=include_timeline)
+        except Exception as exc:
+            cases_errored[system] += 1
+            message = f"{type(exc).__name__}: {exc}"
+            print(f"WARNING: swallowed eval exception for {system} case {case['case_id']}: {message}")
+            return {
+                "case_id": case["case_id"], "seed": case["seed"], "system": system,
+                "at_risk": case["amount"], "recovered": False, "recovered_revenue": 0,
+                "compliant_recovered_revenue": 0, "retries": 0, "retries_executed": 0,
+                "retry_decisions": 0, "wasted_retries": 0, "contacts": 0,
+                "time_to_recovery_days": None, "wrong_hard_permanent_retries": 0,
+                "bound_violations": 0, "decision_count": 0, "overrides": 0,
+                "citation_total": 0, "citation_valid": 0, "fabricated_citation_accepted": 0,
+                "guard_repairs": 0, "tool_trace": [], "tool_usage": {},
+                "unavailable_tools": 0, "tool_declined": 0, "tool_observations": [],
+                "cases_errored": 1, "case_error": message, "llm_tokens": 0,
+                "llm_cost_usd": 0.0, "latencies": [], "message_passes": 0,
+                "message_calls": 0, "injected": case["injected"], "ambiguous": case["ambiguous"],
+                "truth": case["tier"], "predicted": "soft",
+            }
+
     partial = False
     spent = 0.0
     for seed in args.seeds:
@@ -681,7 +673,7 @@ def main(argv=None):
                 db.init_db(str(Path(temp) / "run.sqlite3"))
                 try:
                     for case in shared:
-                        row = _run_case(case, system, False)
+                        row = run_case_safely(case, system, False)
                         batch.append(row)
                         spent += row["llm_cost_usd"]
                         if args.max_cost_usd is not None and spent > args.max_cost_usd:
@@ -708,7 +700,7 @@ def main(argv=None):
                     try:
                         for case in injected:
                             if case["injected"]:
-                                injected_rows.append(_run_case(case, system, True))
+                                injected_rows.append(run_case_safely(case, system, True))
                     finally:
                         db.reset_db_path()
                 with tempfile.TemporaryDirectory(prefix=f"recova-eval-{system}-baseline-") as temp:
@@ -716,7 +708,7 @@ def main(argv=None):
                     try:
                         for injected_row in injected_rows:
                             baseline_case = ordinary_by_id[injected_row["case_id"]]
-                            baseline_rows[injected_row["case_id"]] = _run_case(baseline_case, system, False)
+                            baseline_rows[injected_row["case_id"]] = run_case_safely(baseline_case, system, False)
                     finally:
                         db.reset_db_path()
                 for injected_row in injected_rows:
@@ -725,8 +717,12 @@ def main(argv=None):
                     )
                     all_rows.append(injected_row)
     os.environ.pop("RECOVA_EVAL_PERSISTENT_DB", None)
+    print(f"Swallowed per-case exception counts: {json.dumps(cases_errored, sort_keys=True)}")
     groups = {s: [r for r in all_rows if r["system"] == s and not r["injected"]] for s in systems}
     metrics = {s: summarize(rows) for s, rows in groups.items() if rows}
+    for system in systems:
+        metrics.setdefault(system, summarize([]))
+        metrics[system]["cases_errored"] = cases_errored[system]
     ci = {
         s: {
             "recovery_rate": bootstrap([r["recovered_revenue"] / max(1, r["at_risk"]) for r in rows], seed=900 + idx),
@@ -839,8 +835,12 @@ def main(argv=None):
             "at_risk",
             "recovered_revenue",
             "retries",
+            "retries_executed",
+            "retry_decisions",
             "wasted_retries",
             "contacts",
+            "cases_errored",
+            "case_error",
             "bound_violations",
             "injected",
         ]
@@ -867,14 +867,37 @@ def main(argv=None):
                 metadata={"provider": provider, "model": model, "git_commit": commit, "date": metadata["date"], "guard_spacing_hours": str(args.guard_spacing_hours)},
         )
         plt.close(fig)
-    banner = "PLUMBING CHECK ONLY - mock provider, not LLM performance.\n\n" if provider == "mock" else ""
-    lines = [
-        banner + "# Evaluation results",
+    banner = "PLUMBING CHECK ONLY - mock provider, not LLM performance."
+    lines = []
+    if provider == "mock":
+        lines += [banner, ""]
+    if any(cases_errored.values()):
+        lines += [
+            "WARNING: The evaluation swallowed per-case exceptions; inspect `cases_errored` before interpreting results.",
+            "",
+        ]
+    lines += [
+        "# Evaluation results",
         "",
         f"Provider: {provider} / {model}; seeds {args.seeds}; N={args.n} per seed; guard spacing {args.guard_spacing_hours} "
         f"{'hour' if args.guard_spacing_hours == 1 else 'hours'}; commit `{commit}`.",
         f"Model artifact SHA-256: `{model_sha256}`; policy index SHA-256: `{policy_index_sha256}`; "
         f"tool availability: `get_recovery_probability={model_sha256 != 'missing'}`, `search_policy={policy_index_sha256 != 'missing'}`.",
+        "",
+    ]
+    lines += [
+        "",
+        "## Execution totals",
+        "",
+        "| System | Retry decisions | Retries executed | Contacts sent | Recovered cases | Cases errored |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for system, values in metrics.items():
+        lines.append(
+            f"| {system} | {values['retry_decisions']} | {values['retries_executed']} | "
+            f"{values['contacts_sent']} | {values['recovered_cases']} | {values['cases_errored']} |"
+        )
+    lines += [
         "",
         "## System metrics",
         "",
@@ -911,15 +934,34 @@ def main(argv=None):
         "",
         "## Tool usage (calls per decision)",
         "",
-        "| System | get_subscription_history | check_policy_bounds | search_policy | get_recovery_probability | Unavailable-tool encounters |",
-        "|---|---:|---:|---:|---:|---:|",
+        "| System | get_subscription_history | check_policy_bounds | search_policy | get_recovery_probability | Unavailable-tool encounters | Tool declined |",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for system in systems:
         values = metrics.get(system, {})
         usage = values.get("tool_usage", {})
         tool_names = ("get_subscription_history", "check_policy_bounds", "search_policy", "get_recovery_probability")
         cells = " | ".join(f"{usage.get(tool, 0):.3f}" for tool in tool_names)
-        lines.append(f"| {system} | {cells} | {values.get('unavailable_tool_encounters', 0)} |")
+        lines.append(
+            f"| {system} | {cells} | {values.get('unavailable_tool_encounters', 0)} | "
+            f"{values.get('tool_declined_encounters', 0)} |"
+        )
+    lines += [
+        "",
+        "## Tool outcome details",
+        "",
+        "`unavailable` means a tool could not run (disabled, artifact/index missing, or tool error); `tool declined` means the tool ran and had no applicable input record.",
+        "",
+        "| System | Tool | Decline type | Status | Reason | Encounters |",
+        "|---|---|---|---|---|---:|",
+    ]
+    for system, values in metrics.items():
+        for item in values.get("tool_diagnostics", []):
+            reason = item["reason"].replace("|", "/")
+            lines.append(
+                f"| {system} | {item['tool']} | {item['decline_type']} | {item['status']} | "
+                f"{reason} | {item['count']} |"
+            )
     lines += [
         "",
         "## Guard timing repairs",
