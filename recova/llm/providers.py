@@ -12,7 +12,41 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from recova import db
-from recova.llm import Completion, LLMOutputError, Tool
+from recova.llm import Completion, LLMOutputError, LLMQuotaError, Tool
+
+RATE_LIMIT_RETRIES = 4
+MAX_RATE_LIMIT_WAIT_SECONDS = 90.0
+_last_request_at = 0.0
+_quota_exhausted = False
+
+
+def quota_exhausted() -> bool:
+    """True once a provider has refused requests for longer than we are willing to wait.
+
+    The pipeline falls back to rules when the LLM fails, so an evaluation must check this
+    or rules decisions would be scored as LLM decisions.
+    """
+    return _quota_exhausted
+
+
+def reset_quota_state() -> None:
+    global _quota_exhausted
+    _quota_exhausted = False
+
+
+def _retry_wait(response: httpx.Response, attempt: int) -> float:
+    try:
+        return float(response.headers["retry-after"])
+    except (KeyError, ValueError):
+        return 5.0 * 2 ** attempt
+
+
+def _strip_code_fence(raw: str) -> str:
+    """Some models wrap JSON in a Markdown fence even when asked not to."""
+    text = raw.strip()
+    if text.startswith("```") and text.endswith("```") and "\n" in text:
+        return text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+    return text
 
 
 def _tool_schema(tool: Tool) -> dict:
@@ -36,6 +70,29 @@ class BaseProvider:
     def _request_json(self, system: str, messages: list[dict], schema: type[BaseModel],
                       tools: list[Tool] | None) -> tuple[str, int, int, list[dict]]:
         raise NotImplementedError
+
+    def _post(self, url: str, body: dict, headers: dict) -> dict:
+        """POST with optional pacing (LLM_MIN_INTERVAL_SECONDS) and bounded waits on 429 and 503."""
+        global _last_request_at, _quota_exhausted
+        if _quota_exhausted:
+            raise LLMQuotaError("LLM quota already exhausted in this run")
+        interval = float(os.getenv("LLM_MIN_INTERVAL_SECONDS") or 0)
+        with httpx.Client(timeout=self.timeout) as client:
+            for attempt in range(RATE_LIMIT_RETRIES + 1):
+                pause = _last_request_at + interval - time.monotonic()
+                if interval and pause > 0:
+                    time.sleep(pause)
+                _last_request_at = time.monotonic()
+                response = client.post(url, json=body, headers=headers)
+                if response.status_code not in {429, 503}:
+                    response.raise_for_status()
+                    return response.json()
+                wait = _retry_wait(response, attempt)
+                if attempt == RATE_LIMIT_RETRIES or wait > MAX_RATE_LIMIT_WAIT_SECONDS:
+                    break
+                time.sleep(wait)
+        _quota_exhausted = True
+        raise LLMQuotaError(f"HTTP {response.status_code} from the provider after waiting: {response.text[:300]}")
 
     def _cache_path(self, prompt_data: dict, messages: list[dict]) -> Path:
         encoded = json.dumps({**prompt_data, "messages": messages}, sort_keys=True, separators=(",", ":"))
@@ -118,7 +175,9 @@ class BaseProvider:
                         raw_calls = []
                         for i, call in enumerate(returned_calls):
                             arguments = call.get("arguments", {})
-                            raw_calls.append({"id": call.get("id", f"tool_{i}"), "type": "function",
+                            # extra_content carries Gemini thought signatures, which must be sent back.
+                            extra = {"extra_content": call["extra_content"]} if call.get("extra_content") else {}
+                            raw_calls.append({**extra, "id": call.get("id", f"tool_{i}"), "type": "function",
                                               "function": {"name": call["name"],
                                                            "arguments": arguments if isinstance(arguments, str)
                                                            else json.dumps(arguments)}})
@@ -130,7 +189,7 @@ class BaseProvider:
                 else:
                     raise ValueError("Tool call step cap of six exceeded")
                 tool_calls = transcript
-                parsed = json.loads(raw)
+                parsed = json.loads(_strip_code_fence(raw))
                 value = schema.model_validate(parsed)
                 validated = True
                 cached = all_cached
@@ -280,19 +339,20 @@ class OpenAICompatProvider(BaseProvider):
     def _request_json(self, system: str, messages: list[dict], schema: type[BaseModel],
                       tools: list[Tool] | None) -> tuple[str, int, int, list[dict]]:
         body = {"model": self.model, "temperature": 0,
-                "messages": [{"role": "system", "content": system}, *messages],
-                "response_format": {"type": "json_object"}}
-        if tools:
+                "messages": [{"role": "system", "content": system}, *messages]}
+        # Several OpenAI-compatible servers reject JSON mode combined with tools. The prompt states the
+        # schema and the reply is validated either way.
+        if not tools:
+            body["response_format"] = {"type": "json_object"}
+        else:
             body["tools"] = [{"type": "function", "function": {
                 "name": t.name, "description": t.description,
                 "parameters": t.input_model.model_json_schema()}} for t in tools]
-        with httpx.Client(timeout=self.timeout) as client:
-            response = client.post(f"{self.base_url}/chat/completions", json=body,
-                                   headers={"Authorization": f"Bearer {self.api_key}"} if self.api_key else {})
-            response.raise_for_status()
-            data = response.json()
+        data = self._post(f"{self.base_url}/chat/completions", body,
+                          {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {})
         choice = data["choices"][0]["message"]
-        calls = [{"id": c.get("id"), "name": c["function"]["name"], "arguments": c["function"]["arguments"]}
+        calls = [{"id": c.get("id"), "name": c["function"]["name"], "arguments": c["function"]["arguments"],
+                  **({"extra_content": c["extra_content"]} if c.get("extra_content") else {})}
                  for c in choice.get("tool_calls") or []]
         usage = data.get("usage", {})
         return choice.get("content") or "{}", usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0), calls
@@ -311,12 +371,8 @@ class AnthropicProvider(BaseProvider):
                 "system": system, "messages": messages}
         if tools:
             body["tools"] = [_tool_schema(t) for t in tools]
-        with httpx.Client(timeout=self.timeout) as client:
-            response = client.post("https://api.anthropic.com/v1/messages", json=body,
-                                   headers={"x-api-key": self.api_key,
-                                            "anthropic-version": "2023-06-01"})
-            response.raise_for_status()
-            data = response.json()
+        data = self._post("https://api.anthropic.com/v1/messages", body,
+                          {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"})
         blocks = data.get("content", [])
         text = next((b.get("text", "") for b in blocks if b.get("type") == "text"), "{}")
         calls = [{"id": b["id"], "name": b["name"], "arguments": b["input"]}

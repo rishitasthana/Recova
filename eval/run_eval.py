@@ -146,6 +146,7 @@ def score_classifier(over_budget=lambda row: False):
     """Score the production classifier on labelled unclear messages, against always answering soft."""
     from recova import db
     from recova.classifier import classify
+    from recova.llm.providers import quota_exhausted
 
     truth, predicted, sources = [], [], {}
     cost = 0.0
@@ -163,6 +164,9 @@ def score_classifier(over_budget=lambda row: False):
                     "error_source": "simulator", "error_step": "authorization", "raw_payload": "{}",
                 })
                 row = db.get_classification(classify(event_id))
+                if quota_exhausted():
+                    over_budget({"llm_cost_usd": 0})
+                    break  # This answer is the soft fallback, not the model's.
                 truth.append(item["label"])
                 predicted.append(row["classification"])
                 sources[row["lookup_source"]] = sources.get(row["lookup_source"], 0) + 1
@@ -579,6 +583,7 @@ def _run_case(case, system, robust, *, include_timeline=False):
                 "latencies": latencies,
                 "message_passes": sum(x["validated"] for x in calls),
                 "message_calls": len(calls),
+                "llm_failures": sum(not x["validated"] for x in calls),
                 "injected": case["injected"],
             }
         finally:
@@ -599,6 +604,7 @@ def summarize(rows):
             tool_diagnostics[key] = tool_diagnostics.get(key, 0) + 1
     metrics = {
         "recovery_rate": recovered / amount if amount else 0,
+        "llm_failures": sum(r.get("llm_failures", 0) for r in rows),
         "retry_decisions": sum(r.get("retry_decisions", 0) for r in rows),
         "retries_executed": sum(r.get("retries_executed", r.get("retries", 0)) for r in rows),
         "contacts_sent": sum(r["contacts"] for r in rows),
@@ -779,13 +785,16 @@ def main(argv=None):
                 "message_calls": 0, "injected": case["injected"],
             }
 
+    from recova.llm.providers import quota_exhausted, reset_quota_state
+
+    reset_quota_state()
     partial = False
     spent = 0.0
 
     def over_budget(row):
         nonlocal spent, partial
         spent += row["llm_cost_usd"]
-        partial = partial or (args.max_cost_usd is not None and spent > args.max_cost_usd)
+        partial = partial or quota_exhausted() or (args.max_cost_usd is not None and spent > args.max_cost_usd)
         return partial
 
     for seed in args.seeds:
@@ -799,6 +808,9 @@ def main(argv=None):
                 try:
                     for case in shared:
                         row = run_case_safely(case, system, False)
+                        if quota_exhausted():
+                            partial = True
+                            break  # Part of this episode fell back to rules, so it is not an LLM result.
                         batch.append(row)
                         if over_budget(row):
                             break
@@ -830,7 +842,11 @@ def main(argv=None):
                     try:
                         for case in injected:
                             if case["injected"]:
-                                injected_rows.append(run_case_safely(case, system, True))
+                                row = run_case_safely(case, system, True)
+                                if quota_exhausted():
+                                    partial = True
+                                    break
+                                injected_rows.append(row)
                                 if over_budget(injected_rows[-1]):
                                     break
                     finally:
@@ -843,6 +859,10 @@ def main(argv=None):
                                 break
                             baseline_case = ordinary_by_id[injected_row["case_id"]]
                             baseline_rows[injected_row["case_id"]] = run_case_safely(baseline_case, system, False)
+                            if quota_exhausted():
+                                del baseline_rows[injected_row["case_id"]]
+                                partial = True
+                                break
                             over_budget(baseline_rows[injected_row["case_id"]])
                     finally:
                         db.reset_db_path()
@@ -972,6 +992,7 @@ def main(argv=None):
         )
         plt.close(fig)
     banner = "PLUMBING CHECK ONLY - mock provider, not LLM performance."
+    llm_failures = {system: values["llm_failures"] for system, values in metrics.items() if values["llm_failures"]}
     lines = []
     if provider == "mock":
         lines += [banner, ""]
@@ -981,6 +1002,11 @@ def main(argv=None):
             "",
         ]
     lines += [
+        *(
+            [f"WARNING: LLM calls failed and fell back to rules: `{json.dumps(llm_failures, sort_keys=True)}`. "
+             "Those decisions are not LLM results.", ""]
+            if llm_failures else []
+        ),
         "# Evaluation results",
         "",
         f"Provider: {provider} / {model}; seeds {args.seeds}; N={args.n} per seed; guard spacing {args.guard_spacing_hours} "
@@ -1098,7 +1124,7 @@ def main(argv=None):
         "",
         f"`{json.dumps(_rounded_display(robust), sort_keys=True)}`",
         "",
-        f"Partial due to budget: {partial}.",
+        f"Partial (budget or provider quota reached): {partial}.",
     ]
     (out / "RESULTS.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"Results saved: {out.resolve()}")
