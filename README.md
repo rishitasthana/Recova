@@ -1,7 +1,9 @@
 # ReCova - Hybrid LLM + Rules Payment Recovery Agent
 
 [![CI](https://github.com/rishitasthana/Recova/actions/workflows/ci.yml/badge.svg)](https://github.com/rishitasthana/Recova/actions/workflows/ci.yml)
-![Python](https://img.shields.io/badge/python-3.11%20%7C%203.13-blue)
+[![Python 3.11 and 3.13](https://img.shields.io/badge/python-3.11%20%7C%203.13-blue)](.github/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Data: simulated](https://img.shields.io/badge/data-simulated-lightgrey)](#limitations)
 
 ReCova recovers failed subscription payments. When a payment fails, an LLM advisor agent investigates it with tools (payment history, customer segment, policy search, a recovery-probability model) and proposes an action. A deterministic **policy guard** then checks the proposal against hard business bounds and either allows it, repairs its timing, or overrides it with the rules-engine decision. Every step is stored in an audit trail.
 
