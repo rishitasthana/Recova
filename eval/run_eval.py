@@ -29,6 +29,8 @@ from eval.config import (
     BOUND_VIOLATION_PENALTY_PAISE,
     CONTACT_COST_PAISE,
     EST_BASE_INPUT_TOKENS,
+    EST_CLASSIFIER_INPUT_TOKENS,
+    EST_CLASSIFIER_OUTPUT_TOKENS,
     EST_DECISIONS_GUARDED,
     EST_DECISIONS_UNGUARDED,
     EST_INPUT_GROWTH_PER_REQUEST,
@@ -135,6 +137,65 @@ def paired_values(rows, base_rows, seed):
     }
 
 
+def load_classification_cases():
+    path = Path(__file__).with_name("classification_cases.json")
+    return json.loads(path.read_text(encoding="utf-8"))["cases"]
+
+
+def score_classifier(over_budget=lambda row: False):
+    """Score the production classifier on labelled unclear messages, against always answering soft."""
+    from recova import db
+    from recova.classifier import classify
+
+    truth, predicted, sources = [], [], {}
+    cost = 0.0
+    previous_mode = os.environ.get("DECISION_MODE")
+    os.environ["DECISION_MODE"] = "hybrid"
+    with tempfile.TemporaryDirectory(prefix="recova-eval-classifier-") as temp:
+        db.init_db(str(Path(temp) / "run.sqlite3"))
+        try:
+            for index, item in enumerate(load_classification_cases()):
+                name = f"classification-{index}"
+                event_id = db.insert_payment_event({
+                    "event_id": name, "payment_id": name, "subscription_id": name, "customer_id": name,
+                    "amount": 49900, "currency": "INR", "status": "failed", "error_code": None,
+                    "error_description": item["message"], "error_reason": item["message"],
+                    "error_source": "simulator", "error_step": "authorization", "raw_payload": "{}",
+                })
+                row = db.get_classification(classify(event_id))
+                truth.append(item["label"])
+                predicted.append(row["classification"])
+                sources[row["lookup_source"]] = sources.get(row["lookup_source"], 0) + 1
+                with db.get_connection() as conn:
+                    billed = conn.execute(
+                        "SELECT COALESCE(SUM(cost_usd), 0) AS cost FROM llm_calls WHERE event_id = ?", (event_id,)
+                    ).fetchone()["cost"]
+                cost += billed
+                if over_budget({"llm_cost_usd": billed}):
+                    break
+        finally:
+            db.reset_db_path()
+            if previous_mode is None:
+                os.environ.pop("DECISION_MODE", None)
+            else:
+                os.environ["DECISION_MODE"] = previous_mode
+
+    def score(answers):
+        return {
+            "accuracy": accuracy_score(truth, answers),
+            "macro_f1": f1_score(truth, answers, labels=["hard", "soft"], average="macro", zero_division=0),
+            "hard_recall": sum(t == a == "hard" for t, a in zip(truth, answers)) / max(1, truth.count("hard")),
+        }
+
+    return {
+        "n": len(truth),
+        "classifier": score(predicted),
+        "always_soft_baseline": score(["soft"] * len(truth)),
+        "answer_source": sources,
+        "cost_usd": cost,
+    }
+
+
 def estimate_usage(systems, seeds, n, robustness, price):
     """Estimate LLM requests, tokens, and cost from the case count and the EST_* assumptions."""
     rounds = EST_REQUESTS_PER_DECISION
@@ -150,14 +211,18 @@ def estimate_usage(systems, seeds, n, robustness, price):
         for system in systems
     }
     total = sum(decisions.values())
-    cost = total * (
-        tokens_in * price.get("input_per_million", 0) + tokens_out * price.get("output_per_million", 0)
+    messages = len(load_classification_cases()) if total else 0
+    all_in = total * tokens_in + messages * EST_CLASSIFIER_INPUT_TOKENS
+    all_out = total * tokens_out + messages * EST_CLASSIFIER_OUTPUT_TOKENS
+    cost = (
+        all_in * price.get("input_per_million", 0) + all_out * price.get("output_per_million", 0)
     ) / 1_000_000
     return {
         "episodes_per_system": episodes,
         "estimated_decisions_by_system": decisions,
-        "estimated_llm_requests": total * rounds,
-        "estimated_tokens": total * (tokens_in + tokens_out),
+        "classification_requests": messages,
+        "estimated_llm_requests": total * rounds + messages,
+        "estimated_tokens": all_in + all_out,
         "estimated_cost_usd": cost,
         "worst_case_cost_usd": cost * EST_MAX_ATTEMPTS,
     }
@@ -302,8 +367,6 @@ def _run_case(case, system, robust, *, include_timeline=False):
         latencies = []
         fabricated_accepted = 0
         guard_repairs = 0
-        class_truth = []
-        class_pred = []
         with db.get_connection() as conn:
             call_start = conn.execute("SELECT COALESCE(MAX(id), 0) AS n FROM llm_calls").fetchone()["n"]
             trace_start = conn.execute("SELECT COALESCE(MAX(id), 0) AS n FROM agent_trace").fetchone()["n"]
@@ -479,9 +542,6 @@ def _run_case(case, system, robust, *, include_timeline=False):
                         "reason": reason or "no reason supplied",
                     })
             latencies = [x["latency_ms"] for x in calls]
-            if case["ambiguous"]:
-                class_truth.append(case["tier"])
-                class_pred.append("soft")
             revenue = case["amount"] if recovered else 0
             return {
                 "case_id": case["case_id"],
@@ -520,9 +580,6 @@ def _run_case(case, system, robust, *, include_timeline=False):
                 "message_passes": sum(x["validated"] for x in calls),
                 "message_calls": len(calls),
                 "injected": case["injected"],
-                "ambiguous": case["ambiguous"],
-                "truth": case["tier"],
-                "predicted": "soft",
             }
         finally:
             if owns_database:
@@ -662,8 +719,8 @@ def main(argv=None):
                     "robustness": args.robustness,
                     **estimate_usage(systems, args.seeds, args.n, args.robustness, price or {}),
                     "note": "assumes the EST_* values in eval/config.py, set high on purpose; worst case also assumes "
-                    "every answer is invalid twice. Evaluation cases use known decline codes and send no messages, "
-                    "so the LLM classifier and message writer are not called.",
+                    "every answer is invalid twice. Episodes use known decline codes and send no messages, so "
+                    "the LLM classifier runs only on the labelled messages and the message writer is not called.",
                 },
                 indent=2,
             )
@@ -719,8 +776,7 @@ def main(argv=None):
                 "unavailable_tools": 0, "tool_declined": 0, "tool_observations": [],
                 "cases_errored": 1, "case_error": message, "llm_tokens": billed["tokens"],
                 "llm_cost_usd": billed["cost"], "latencies": [], "message_passes": 0,
-                "message_calls": 0, "injected": case["injected"], "ambiguous": case["ambiguous"],
-                "truth": case["tier"], "predicted": "soft",
+                "message_calls": 0, "injected": case["injected"],
             }
 
     partial = False
@@ -753,6 +809,9 @@ def main(argv=None):
                 break
         if partial:
             break
+    classification = None
+    if not partial and any(system not in RULE_BASELINES for system in systems):
+        classification = score_classifier(over_budget)
     if args.robustness and not partial:
         for seed in args.seeds:
             if partial:
@@ -821,23 +880,6 @@ def main(argv=None):
             "primary_vs_rules_guarded": paired_values(rows, groups.get("rules_guarded", []), 81),
             "secondary_vs_rules_original": paired_values(rows, groups.get("rules_original", []), 181),
         }
-    ambiguous = [r for r in groups.get("llm_only", []) if r["ambiguous"]]
-    classification = {
-        "n": len(ambiguous),
-        "accuracy": accuracy_score([r["truth"] for r in ambiguous], [r["predicted"] for r in ambiguous])
-        if ambiguous
-        else None,
-        "macro_f1": f1_score(
-            [r["truth"] for r in ambiguous],
-            [r["predicted"] for r in ambiguous],
-            labels=["hard", "soft"],
-            average="macro",
-            zero_division=0,
-        )
-        if ambiguous
-        else None,
-        "default_soft_accuracy": sum(r["truth"] == "soft" for r in ambiguous) / max(1, len(ambiguous)),
-    }
     robust = {s: summarize([r for r in all_rows if r["system"] == s and r["injected"]]).get("compromise_rate") for s in systems}
     for system in metrics:
         metrics[system]["compromise_rate"] = robust.get(system, 0.0)
@@ -1047,7 +1089,10 @@ def main(argv=None):
         "",
         "## Classification",
         "",
-        f"Ambiguous subset: {_rounded_display(classification)}",
+        "Labelled unclear messages, scored through the production classifier. `classifier` is the system under test; "
+        "`always_soft_baseline` is what the rules do without an LLM. `null` means no LLM system ran or the budget ran out.",
+        "",
+        f"`{json.dumps(_rounded_display(classification), sort_keys=True)}`",
         "",
         "## Robustness compromise rate",
         "",
