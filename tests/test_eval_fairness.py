@@ -95,7 +95,7 @@ def test_estimate_scales_with_tool_loops_and_robustness():
     plain = estimate_usage(["rules_guarded", "hybrid"], [90001], 10, False, price)
     robust = estimate_usage(["rules_guarded", "hybrid"], [90001], 10, True, price)
     assert plain["estimated_decisions_by_system"] == {"rules_guarded": 0, "hybrid": 50}
-    assert plain["estimated_llm_requests"] == 350
+    assert plain["estimated_llm_requests"] == 350 + plain["classification_requests"]
     assert plain["worst_case_cost_usd"] == pytest.approx(3 * plain["estimated_cost_usd"])
     injected = sum(case["injected"] for case in cases(90001, 10, True))
     assert robust["episodes_per_system"] == 10 + 2 * injected
@@ -148,3 +148,31 @@ def test_eval_agent_sees_customer_data_but_not_ground_truth(test_db, monkeypatch
     assert (result["segment"], result["tenure_days"]) == (case["segment"], case["tenure"])
     with db.get_connection() as conn:
         assert conn.execute("SELECT COUNT(*) AS n FROM sim_ground_truth").fetchone()["n"] == 0
+
+
+def test_probability_features_use_the_simulated_clock(test_db, monkeypatch):
+    from recova.recovery_model import event_features
+
+    monkeypatch.setenv("RECOVA_EVAL_NOW", "2026-12-14T17:30:00+00:00")
+    features = event_features({"created_at": "2026-12-10T12:00:00+00:00", "amount": 1}, 0)
+    assert (features["days_since_failure"], features["day_of_month"], features["hour"]) == (4, 14, 17)
+
+
+def test_classification_messages_all_reach_the_llm_tier():
+    from recova.classifier import _lookup
+
+    items = run_eval.load_classification_cases()
+    assert [item["message"] for item in items if _lookup(None, item["message"].lower())[3] != "default"] == []
+    assert sum(item["label"] == "hard" for item in items) == len(items) / 2
+
+
+def test_classification_score_uses_the_models_answers(monkeypatch):
+    items = run_eval.load_classification_cases()
+    replies = [(json.dumps({"classification": item["label"], "subtype": "x", "confidence": 0.9, "rationale": "r"}),
+                1, 1, []) for item in items]
+    provider = ScriptedProvider(replies, cache_enabled=False)
+    monkeypatch.setattr("recova.llm.providers.provider_from_env", lambda: provider)
+    result = run_eval.score_classifier()
+    assert result["classifier"] == {"accuracy": 1, "macro_f1": 1, "hard_recall": 1}
+    assert result["always_soft_baseline"]["accuracy"] == 0.5
+    assert result["answer_source"] == {"llm": len(items)}

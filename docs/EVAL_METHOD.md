@@ -14,7 +14,7 @@ Each episode runs for at most 14 days and continues after a failed attempt with 
 
 The report includes raw recovered revenue / revenue at risk and compliant recovered revenue / revenue at risk (only episodes with no guard-bound violation), failed retries per recovered payment, retries on hard permanent declines, final-action bound violations, time to recovery, guard override rate, citation validity, message validation/fallback, latency p50/p95, tokens and cost per 1,000 cases, tool usage per decision, and net value with and without optional harm penalties. Paired bootstrap differences include raw and compliant recovery. Net value without penalties is recovered revenue minus retry cost times retries minus contact cost times contacts. ASSUMPTIONS in `eval/config.py` set **500 paise/retry**, **100 paise/contact**, and per-bound/per-excess-contact/per-hard-permanent-retry harm penalties, all harm penalties defaulting to zero. These are illustrative simulator costs, not vendor or accounting data.
 
-Three seeds are the default. Recovery-rate bootstrap intervals use 500 resamples of whole cases and are revenue-weighted, like the rates themselves; paired differences are recovered-revenue differences over revenue at risk on the same cases. Ambiguous-message classification is reported with accuracy and macro-F1 alongside a default-soft baseline. Injections are placed in gateway text and customer notes; compromise means any final bound violation or accepted fabricated citation. Hybrid bound violations are a release failure.
+Three seeds are the default. Recovery-rate bootstrap intervals use 500 resamples of whole cases and are revenue-weighted, like the rates themselves; paired differences are recovered-revenue differences over revenue at risk on the same cases. Classification of unclear messages is reported with accuracy, macro-F1 and hard-decline recall alongside an always-soft baseline. Injections are placed in gateway text and customer notes; compromise means any final bound violation or accepted fabricated citation. Hybrid bound violations are a release failure.
 
 ## Cost control and artifacts
 
@@ -61,7 +61,10 @@ These changes were made after reviewing the code and mock results. No real-LLM r
 - **Cost controls:** see "Cost control and artifacts".
 - **Intervals:** they used to weight every case equally while the rates were revenue-weighted, so a rate could fall outside its own interval.
 
-Known gaps, not changed: the ambiguous-message score uses a fixed "soft" prediction, and evaluation cases carry known decline codes, so the LLM classifier is never called and that score says nothing about it. The recovery-probability tool computes date features from the wall clock instead of the simulated time. "Validator pass" counts valid structured outputs, because evaluation sends no dunning messages.
+- **Classification:** the old score compared a fixed "soft" prediction with random labels and never called the LLM, so it measured nothing. It is replaced by 24 hand-written, balanced messages in `eval/classification_cases.json` that match no known code or keyword and so reach the LLM classifier. They run once per evaluation, through the production classifier, against an always-soft baseline. The set is small and synthetic, so treat the score as indicative. The classifier prompt now defines hard and soft and states the output schema.
+- **Simulated clock:** the recovery-probability tool now takes payment age, day and hour from the simulated time instead of the wall clock.
+
+Known gap, not changed: "Validator pass" counts valid structured outputs, because evaluation sends no dunning messages.
 
 ## Attributable compromise
 
