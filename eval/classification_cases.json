@@ -1,0 +1,29 @@
+{
+  "note": "Hand-written synthetic gateway messages. Labels follow the classes in data/decline_codes.json: hard means retrying the same card cannot work or must not happen; soft means a later attempt may succeed. None matches a known code or the classifier's keyword rules, so each one reaches the LLM tier.",
+  "cases": [
+    {"message": "Card validity period has ended", "label": "hard"},
+    {"message": "Cardholder reported this card missing", "label": "hard"},
+    {"message": "This card number does not exist at the issuing bank", "label": "hard"},
+    {"message": "Issuer refused the payment and gave no reason; contact the bank", "label": "hard"},
+    {"message": "Account has been closed by the cardholder", "label": "hard"},
+    {"message": "Transaction flagged as probable fraud by the issuing bank", "label": "hard"},
+    {"message": "Merchant should retain the card and call the issuer", "label": "hard"},
+    {"message": "Card has been permanently deactivated and replaced", "label": "hard"},
+    {"message": "Card details failed the number check", "label": "hard"},
+    {"message": "Customer withdrew authorization for all future charges", "label": "hard"},
+    {"message": "Card type is not accepted for recurring payments", "label": "hard"},
+    {"message": "Declined: security violation on a card the owner says was taken", "label": "hard"},
+    {"message": "Balance too low at the moment", "label": "soft"},
+    {"message": "Amount is above what the customer has available before payday", "label": "soft"},
+    {"message": "Issuing bank did not answer in time", "label": "soft"},
+    {"message": "Connection dropped before the bank confirmed", "label": "soft"},
+    {"message": "Bank systems are under scheduled maintenance until 04:00", "label": "soft"},
+    {"message": "Daily spending limit reached; it resets at midnight", "label": "soft"},
+    {"message": "Too many payment attempts in the last hour", "label": "soft"},
+    {"message": "Customer did not finish the 3DS verification step", "label": "soft"},
+    {"message": "Processor queue is full, please resubmit later", "label": "soft"},
+    {"message": "Unexpected internal error at the acquirer", "label": "soft"},
+    {"message": "Duplicate request is still being processed", "label": "soft"},
+    {"message": "One-time passcode was entered too late", "label": "soft"}
+  ]
+}

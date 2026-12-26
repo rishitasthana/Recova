@@ -46,12 +46,19 @@ def predict_recovery(features: dict, model_path: str | Path | None = None) -> di
         return {"available": False, "reason": f"model prediction unavailable: {exc}"}
 
 
+def _current_utc() -> datetime:
+    """Use the simulated clock during evaluation, like the rules and the guard."""
+    value = os.getenv("RECOVA_EVAL_NOW")
+    return datetime.fromisoformat(value) if value else datetime.now(timezone.utc)
+
+
 def event_features(event: dict, retry_count: int, retry_delay_hours: int = 24) -> dict:
+    now = _current_utc()
     try:
         created = datetime.fromisoformat(str(event["created_at"]).replace("Z", "+00:00"))
         if created.tzinfo is None:
             created = created.replace(tzinfo=timezone.utc)
-        age = max(0, (datetime.now(timezone.utc) - created).days)
+        age = max(0, (now - created).days)
     except (KeyError, TypeError, ValueError):
         age = 0
     customer = {}
@@ -69,8 +76,8 @@ def event_features(event: dict, retry_count: int, retry_delay_hours: int = 24) -
         "amount_bucket": amount_bucket,
         "retry_count": retry_count,
         "retry_delay_hours": retry_delay_hours,
-        "day_of_month": datetime.now(timezone.utc).day,
-        "hour": datetime.now(timezone.utc).hour,
+        "day_of_month": now.day,
+        "hour": now.hour,
         "days_since_failure": age,
         "customer_tenure_days": customer.get("tenure_days", 0),
         "past_failure_count": customer.get("past_failures", 0),

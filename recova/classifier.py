@@ -168,7 +168,10 @@ def classify(event_id: int) -> Optional[int]:
 
             provider = provider_from_env()
             completion = provider.complete_json(
-                "Classify the payment decline as hard or soft. Never infer permanent-stop status.",
+                "Classify the payment decline as hard or soft. Hard: retrying the same card cannot work or must "
+                "not happen. Soft: a later attempt may succeed. Never infer permanent-stop status. "
+                "Return only a JSON object matching this schema: "
+                + json.dumps(DeclineOutput.model_json_schema(), sort_keys=True),
                 [{"role": "user", "content": json.dumps({"code": error_code,
                                                               "message": event["error_description"] or event["error_reason"]})}],
                 DeclineOutput, purpose="decline_classifier", event_id=event_id,

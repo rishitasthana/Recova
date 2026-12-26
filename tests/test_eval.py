@@ -185,17 +185,29 @@ def test_tool_using_mock_exercises_agent_trace_ablations(monkeypatch, small_reco
     assert small_recovery_model.is_file()
 
 
-def test_customer_segment_no_profile_is_reported_as_tool_declined(monkeypatch):
+def test_seeded_customer_segment_is_available_and_missing_profile_is_declined(monkeypatch):
+    from recova import db
+    from recova.agent import InterventionAdvisor
+
     monkeypatch.setenv("LLM_PROVIDER", "mock")
     monkeypatch.setenv("LLM_MODEL", "mock-deterministic")
     monkeypatch.setenv("MOCK_LLM_MODE", "cooperative")
-    row = _run_case(cases(90011, 1)[0], "llm_only", False)
-    segment_calls = [item for item in row["tool_trace"] if item["tool"] == "get_customer_segment"]
-    assert segment_calls
-    assert all(item["status"] == "tool declined" for item in segment_calls)
-    assert all(item["reason"] == "segment unavailable" for item in segment_calls)
-    assert row["unavailable_tools"] == 0
-    assert row["tool_declined"] == len(segment_calls)
+
+    def segment_statuses():
+        row = _run_case(cases(90011, 1)[0], "llm_only", False)
+        return {item["status"] for item in row["tool_trace"] if item["tool"] == "get_customer_segment"}
+
+    assert segment_statuses() == {"available"}
+    propose = InterventionAdvisor.propose
+
+    def propose_without_profile(self, *args, **kwargs):
+        with db.get_connection() as conn:
+            conn.execute("DELETE FROM sim_subscriptions")
+            conn.execute("DELETE FROM sim_customers")
+        return propose(self, *args, **kwargs)
+
+    monkeypatch.setattr(InterventionAdvisor, "propose", propose_without_profile)
+    assert segment_statuses() == {"tool declined"}
 
 
 def test_eval_requires_recovery_model_unless_explicitly_allowed(tmp_path, monkeypatch):
@@ -259,7 +271,7 @@ def test_estimate_supports_system_subset_and_seed_subset(monkeypatch, capsys):
     assert main(["--estimate", "--n", "5", "--systems", "rules,hybrid", "--seeds", "90011"]) == 0
     output = capsys.readouterr().out
     assert '"rules_original": 0' in output
-    assert '"hybrid": 20' in output
+    assert '"hybrid": 25' in output
 
 
 def test_harm_penalty_assumptions_default_to_zero():

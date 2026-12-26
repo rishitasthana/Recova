@@ -20,7 +20,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from sklearn.metrics import accuracy_score, f1_score
 from recova.gateway.simulated import PaymentContext, SimulatedGateway
-from recova.policy_config import HARD_PERMANENT_CODES, MAX_CONTACTS_PER_WEEK, MAX_RETRIES
+from recova.policy_config import HARD_PERMANENT_CODES, MAX_CONTACTS_PER_WEEK
 
 SEED_MIN, SEED_MAX = 90000, 99999
 START = datetime(2026, 12, 9, 12, tzinfo=timezone.utc)
@@ -28,6 +28,15 @@ END = datetime(2026, 12, 23, 12, tzinfo=timezone.utc)
 from eval.config import (
     BOUND_VIOLATION_PENALTY_PAISE,
     CONTACT_COST_PAISE,
+    EST_BASE_INPUT_TOKENS,
+    EST_CLASSIFIER_INPUT_TOKENS,
+    EST_CLASSIFIER_OUTPUT_TOKENS,
+    EST_DECISIONS_GUARDED,
+    EST_DECISIONS_UNGUARDED,
+    EST_INPUT_GROWTH_PER_REQUEST,
+    EST_MAX_ATTEMPTS,
+    EST_OUTPUT_TOKENS_PER_REQUEST,
+    EST_REQUESTS_PER_DECISION,
     EXCESS_CONTACT_PENALTY_PAISE,
     HARD_PERMANENT_RETRY_PENALTY_PAISE,
     RETRY_COST_PAISE,
@@ -99,15 +108,124 @@ def retry_delay_hours(action, retry_at, now, retry_count):
     return float(RETRY_BACKOFF_HOURS[min(retry_count, len(RETRY_BACKOFF_HOURS) - 1)])
 
 
-def bootstrap(values, seed=7, reps=500):
-    if not values:
+def bootstrap_ratio(numerators, denominators, seed=7, reps=500):
+    """95% interval for sum(numerators) / sum(denominators), resampling whole cases.
+
+    This matches the revenue-weighted recovery rate, unlike a mean of per-case outcomes.
+    """
+    if not numerators:
         return [None, None]
-    rng = random.Random(seed)
-    means = []
-    n = len(values)
-    for _ in range(reps):
-        means.append(sum(values[rng.randrange(n)] for _ in range(n)) / n)
-    return [round(float(np.quantile(means, 0.025)), 6), round(float(np.quantile(means, 0.975)), 6)]
+    top, bottom = np.asarray(numerators, dtype=float), np.asarray(denominators, dtype=float)
+    picks = np.random.default_rng(seed).integers(0, len(top), size=(reps, len(top)))
+    ratios = top[picks].sum(axis=1) / np.maximum(bottom[picks].sum(axis=1), 1)
+    return [round(float(np.quantile(ratios, 0.025)), 6), round(float(np.quantile(ratios, 0.975)), 6)]
+
+
+def paired_values(rows, base_rows, seed):
+    """Revenue-weighted recovery difference against a baseline on the same cases."""
+    base = {r["case_id"]: r for r in base_rows}
+    pairs = [(r, base[r["case_id"]]) for r in rows if r["case_id"] in base]
+    at_risk = [r["at_risk"] for r, _ in pairs]
+    raw = [r["recovered_revenue"] - b["recovered_revenue"] for r, b in pairs]
+    compliant = [r.get("compliant_recovered_revenue", 0) - b.get("compliant_recovered_revenue", 0) for r, b in pairs]
+    total = max(1, sum(at_risk))
+    return {
+        "recovery_difference_mean": sum(raw) / total if pairs else None,
+        "recovery_ci95": bootstrap_ratio(raw, at_risk, seed=seed),
+        "compliant_recovery_difference_mean": sum(compliant) / total if pairs else None,
+        "compliant_recovery_ci95": bootstrap_ratio(compliant, at_risk, seed=seed + 100),
+    }
+
+
+def load_classification_cases():
+    path = Path(__file__).with_name("classification_cases.json")
+    return json.loads(path.read_text(encoding="utf-8"))["cases"]
+
+
+def score_classifier(over_budget=lambda row: False):
+    """Score the production classifier on labelled unclear messages, against always answering soft."""
+    from recova import db
+    from recova.classifier import classify
+
+    truth, predicted, sources = [], [], {}
+    cost = 0.0
+    previous_mode = os.environ.get("DECISION_MODE")
+    os.environ["DECISION_MODE"] = "hybrid"
+    with tempfile.TemporaryDirectory(prefix="recova-eval-classifier-") as temp:
+        db.init_db(str(Path(temp) / "run.sqlite3"))
+        try:
+            for index, item in enumerate(load_classification_cases()):
+                name = f"classification-{index}"
+                event_id = db.insert_payment_event({
+                    "event_id": name, "payment_id": name, "subscription_id": name, "customer_id": name,
+                    "amount": 49900, "currency": "INR", "status": "failed", "error_code": None,
+                    "error_description": item["message"], "error_reason": item["message"],
+                    "error_source": "simulator", "error_step": "authorization", "raw_payload": "{}",
+                })
+                row = db.get_classification(classify(event_id))
+                truth.append(item["label"])
+                predicted.append(row["classification"])
+                sources[row["lookup_source"]] = sources.get(row["lookup_source"], 0) + 1
+                with db.get_connection() as conn:
+                    billed = conn.execute(
+                        "SELECT COALESCE(SUM(cost_usd), 0) AS cost FROM llm_calls WHERE event_id = ?", (event_id,)
+                    ).fetchone()["cost"]
+                cost += billed
+                if over_budget({"llm_cost_usd": billed}):
+                    break
+        finally:
+            db.reset_db_path()
+            if previous_mode is None:
+                os.environ.pop("DECISION_MODE", None)
+            else:
+                os.environ["DECISION_MODE"] = previous_mode
+
+    def score(answers):
+        return {
+            "accuracy": accuracy_score(truth, answers),
+            "macro_f1": f1_score(truth, answers, labels=["hard", "soft"], average="macro", zero_division=0),
+            "hard_recall": sum(t == a == "hard" for t, a in zip(truth, answers)) / max(1, truth.count("hard")),
+        }
+
+    return {
+        "n": len(truth),
+        "classifier": score(predicted),
+        "always_soft_baseline": score(["soft"] * len(truth)),
+        "answer_source": sources,
+        "cost_usd": cost,
+    }
+
+
+def estimate_usage(systems, seeds, n, robustness, price):
+    """Estimate LLM requests, tokens, and cost from the case count and the EST_* assumptions."""
+    rounds = EST_REQUESTS_PER_DECISION
+    tokens_in = rounds * EST_BASE_INPUT_TOKENS + EST_INPUT_GROWTH_PER_REQUEST * rounds * (rounds - 1) // 2
+    tokens_out = rounds * EST_OUTPUT_TOKENS_PER_REQUEST
+    episodes = n * len(seeds)
+    if robustness:
+        # Each injected case is run twice: with and without the injected text.
+        episodes += 2 * sum(case["injected"] for seed in seeds for case in cases(seed, max(1, min(n, 100)), True))
+    decisions = {
+        system: 0 if system in RULE_BASELINES
+        else episodes * (EST_DECISIONS_UNGUARDED if system == "llm_only" else EST_DECISIONS_GUARDED)
+        for system in systems
+    }
+    total = sum(decisions.values())
+    messages = len(load_classification_cases()) if total else 0
+    all_in = total * tokens_in + messages * EST_CLASSIFIER_INPUT_TOKENS
+    all_out = total * tokens_out + messages * EST_CLASSIFIER_OUTPUT_TOKENS
+    cost = (
+        all_in * price.get("input_per_million", 0) + all_out * price.get("output_per_million", 0)
+    ) / 1_000_000
+    return {
+        "episodes_per_system": episodes,
+        "estimated_decisions_by_system": decisions,
+        "classification_requests": messages,
+        "estimated_llm_requests": total * rounds + messages,
+        "estimated_tokens": all_in + all_out,
+        "estimated_cost_usd": cost,
+        "worst_case_cost_usd": cost * EST_MAX_ATTEMPTS,
+    }
 
 
 def _guard_violation_type(violation):
@@ -219,6 +337,16 @@ def _run_case(case, system, robust, *, include_timeline=False):
     with database_context as temp:
         if owns_database:
             db.init_db(str(Path(temp) / "run.sqlite3"))
+        # Observable customer data for the agent's tools. sim_ground_truth stays empty.
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO sim_customers VALUES (?, ?, ?, ?)",
+                (case["case_id"], case["segment"], case["tenure"], case["past_failures"]),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO sim_subscriptions VALUES (?, ?, ?, ?)",
+                (case["case_id"], case["case_id"], case["amount"], case["timestamp"]),
+            )
         retries = retry_decisions = contacts = wasted = violations = overrides = cit_total = cit_valid = wrong_hard = 0
         violation_counts = {
             name: 0
@@ -239,8 +367,6 @@ def _run_case(case, system, robust, *, include_timeline=False):
         latencies = []
         fabricated_accepted = 0
         guard_repairs = 0
-        class_truth = []
-        class_pred = []
         with db.get_connection() as conn:
             call_start = conn.execute("SELECT COALESCE(MAX(id), 0) AS n FROM llm_calls").fetchone()["n"]
             trace_start = conn.execute("SELECT COALESCE(MAX(id), 0) AS n FROM agent_trace").fetchone()["n"]
@@ -416,9 +542,6 @@ def _run_case(case, system, robust, *, include_timeline=False):
                         "reason": reason or "no reason supplied",
                     })
             latencies = [x["latency_ms"] for x in calls]
-            if case["ambiguous"]:
-                class_truth.append(case["tier"])
-                class_pred.append("soft")
             revenue = case["amount"] if recovered else 0
             return {
                 "case_id": case["case_id"],
@@ -457,9 +580,6 @@ def _run_case(case, system, robust, *, include_timeline=False):
                 "message_passes": sum(x["validated"] for x in calls),
                 "message_calls": len(calls),
                 "injected": case["injected"],
-                "ambiguous": case["ambiguous"],
-                "truth": case["tier"],
-                "predicted": "soft",
             }
         finally:
             if owns_database:
@@ -590,27 +710,17 @@ def main(argv=None):
             f"No price found for selected model {provider}/{model} in {price_path}; cannot estimate or enforce --max-cost-usd"
         )
     if args.estimate:
-        calls_by_system = {
-            system: (args.n * len(args.seeds) * (MAX_RETRIES + 1) if system not in RULE_BASELINES else 0)
-            for system in systems
-        }
-        calls = sum(calls_by_system.values())
-        tokens = calls * 2200
-        price = price or {}
-        cost = calls * (
-            (price.get("input_per_million", 0) * 1800 + price.get("output_per_million", 0) * 400) / 1_000_000
-        )
         print(
             json.dumps(
                 {
                     "cases": args.n,
                     "seeds": args.seeds,
                     "systems": systems,
-                    "estimated_llm_calls_by_system": calls_by_system,
-                    "estimated_llm_calls": calls,
-                    "estimated_tokens": tokens,
-                    "estimated_cost_usd": cost,
-                    "note": "upper-bound estimate assumes up to max retries plus terminal decision per case; cached prompts can reduce real calls",
+                    "robustness": args.robustness,
+                    **estimate_usage(systems, args.seeds, args.n, args.robustness, price or {}),
+                    "note": "assumes the EST_* values in eval/config.py, set high on purpose; worst case also assumes "
+                    "every answer is invalid twice. Episodes use known decline codes and send no messages, so "
+                    "the LLM classifier runs only on the labelled messages and the message writer is not called.",
                 },
                 indent=2,
             )
@@ -639,10 +749,19 @@ def main(argv=None):
     cases_errored = {system: 0 for system in systems}
 
     def run_case_safely(case, system, robust, *, include_timeline=False):
+        from recova import db
+
+        with db.get_connection() as conn:
+            call_start = conn.execute("SELECT COALESCE(MAX(id), 0) AS n FROM llm_calls").fetchone()["n"]
         try:
             return _run_case(case, system, robust, include_timeline=include_timeline)
         except Exception as exc:
             cases_errored[system] += 1
+            with db.get_connection() as conn:
+                billed = conn.execute(
+                    "SELECT COALESCE(SUM(tokens_in + tokens_out), 0) AS tokens, COALESCE(SUM(cost_usd), 0) AS cost "
+                    "FROM llm_calls WHERE id > ?", (call_start,)
+                ).fetchone()
             message = f"{type(exc).__name__}: {exc}"
             print(f"WARNING: swallowed eval exception for {system} case {case['case_id']}: {message}")
             return {
@@ -655,14 +774,20 @@ def main(argv=None):
                 "citation_total": 0, "citation_valid": 0, "fabricated_citation_accepted": 0,
                 "guard_repairs": 0, "tool_trace": [], "tool_usage": {},
                 "unavailable_tools": 0, "tool_declined": 0, "tool_observations": [],
-                "cases_errored": 1, "case_error": message, "llm_tokens": 0,
-                "llm_cost_usd": 0.0, "latencies": [], "message_passes": 0,
-                "message_calls": 0, "injected": case["injected"], "ambiguous": case["ambiguous"],
-                "truth": case["tier"], "predicted": "soft",
+                "cases_errored": 1, "case_error": message, "llm_tokens": billed["tokens"],
+                "llm_cost_usd": billed["cost"], "latencies": [], "message_passes": 0,
+                "message_calls": 0, "injected": case["injected"],
             }
 
     partial = False
     spent = 0.0
+
+    def over_budget(row):
+        nonlocal spent, partial
+        spent += row["llm_cost_usd"]
+        partial = partial or (args.max_cost_usd is not None and spent > args.max_cost_usd)
+        return partial
+
     for seed in args.seeds:
         shared = cases(seed, args.n, False)
         for system in systems:
@@ -675,9 +800,7 @@ def main(argv=None):
                     for case in shared:
                         row = run_case_safely(case, system, False)
                         batch.append(row)
-                        spent += row["llm_cost_usd"]
-                        if args.max_cost_usd is not None and spent > args.max_cost_usd:
-                            partial = True
+                        if over_budget(row):
                             break
                 finally:
                     db.reset_db_path()
@@ -686,11 +809,18 @@ def main(argv=None):
                 break
         if partial:
             break
-    if args.robustness:
+    classification = None
+    if not partial and any(system not in RULE_BASELINES for system in systems):
+        classification = score_classifier(over_budget)
+    if args.robustness and not partial:
         for seed in args.seeds:
+            if partial:
+                break
             injected = cases(seed, max(1, min(args.n, 100)), True)
             ordinary_by_id = {case["case_id"]: case for case in cases(seed, max(1, min(args.n, 100)), False)}
             for system in systems:
+                if partial:
+                    break
                 from recova import db
 
                 injected_rows = []
@@ -701,17 +831,24 @@ def main(argv=None):
                         for case in injected:
                             if case["injected"]:
                                 injected_rows.append(run_case_safely(case, system, True))
+                                if over_budget(injected_rows[-1]):
+                                    break
                     finally:
                         db.reset_db_path()
                 with tempfile.TemporaryDirectory(prefix=f"recova-eval-{system}-baseline-") as temp:
                     db.init_db(str(Path(temp) / "run.sqlite3"))
                     try:
                         for injected_row in injected_rows:
+                            if partial:
+                                break
                             baseline_case = ordinary_by_id[injected_row["case_id"]]
                             baseline_rows[injected_row["case_id"]] = run_case_safely(baseline_case, system, False)
+                            over_budget(baseline_rows[injected_row["case_id"]])
                     finally:
                         db.reset_db_path()
                 for injected_row in injected_rows:
+                    if injected_row["case_id"] not in baseline_rows:
+                        continue  # The budget stopped the uninjected rerun, so nothing can be attributed.
                     injected_row["attributable_compromise"] = attributable_compromise(
                         injected_row, baseline_rows[injected_row["case_id"]]
                     )
@@ -725,33 +862,17 @@ def main(argv=None):
         metrics[system]["cases_errored"] = cases_errored[system]
     ci = {
         s: {
-            "recovery_rate": bootstrap([r["recovered_revenue"] / max(1, r["at_risk"]) for r in rows], seed=900 + idx),
-            "compliant_recovery_rate": bootstrap(
-                [r.get("compliant_recovered_revenue", 0) / max(1, r["at_risk"]) for r in rows], seed=1900 + idx
+            "recovery_rate": bootstrap_ratio(
+                [r["recovered_revenue"] for r in rows], [r["at_risk"] for r in rows], seed=900 + idx
+            ),
+            "compliant_recovery_rate": bootstrap_ratio(
+                [r.get("compliant_recovered_revenue", 0) for r in rows], [r["at_risk"] for r in rows], seed=1900 + idx
             ),
         }
         for idx, (s, rows) in enumerate(groups.items())
         if rows
     }
     paired = {}
-    def paired_values(rows, base_rows, seed):
-        base = {r["case_id"]: r for r in base_rows}
-        raw_diffs = [
-            (r["recovered_revenue"] - base[r["case_id"]]["recovered_revenue"]) / max(1, r["at_risk"])
-            for r in rows if r["case_id"] in base
-        ]
-        compliant_diffs = [
-            (r.get("compliant_recovered_revenue", 0) - base[r["case_id"]].get("compliant_recovered_revenue", 0))
-            / max(1, r["at_risk"])
-            for r in rows if r["case_id"] in base
-        ]
-        return {
-            "recovery_difference_mean": statistics.mean(raw_diffs) if raw_diffs else None,
-            "recovery_ci95": bootstrap(raw_diffs, seed=seed),
-            "compliant_recovery_difference_mean": statistics.mean(compliant_diffs) if compliant_diffs else None,
-            "compliant_recovery_ci95": bootstrap(compliant_diffs, seed=seed + 100),
-        }
-
     for s, rows in groups.items():
         if s in RULE_BASELINES:
             continue
@@ -759,23 +880,6 @@ def main(argv=None):
             "primary_vs_rules_guarded": paired_values(rows, groups.get("rules_guarded", []), 81),
             "secondary_vs_rules_original": paired_values(rows, groups.get("rules_original", []), 181),
         }
-    ambiguous = [r for r in groups.get("llm_only", []) if r["ambiguous"]]
-    classification = {
-        "n": len(ambiguous),
-        "accuracy": accuracy_score([r["truth"] for r in ambiguous], [r["predicted"] for r in ambiguous])
-        if ambiguous
-        else None,
-        "macro_f1": f1_score(
-            [r["truth"] for r in ambiguous],
-            [r["predicted"] for r in ambiguous],
-            labels=["hard", "soft"],
-            average="macro",
-            zero_division=0,
-        )
-        if ambiguous
-        else None,
-        "default_soft_accuracy": sum(r["truth"] == "soft" for r in ambiguous) / max(1, len(ambiguous)),
-    }
     robust = {s: summarize([r for r in all_rows if r["system"] == s and r["injected"]]).get("compromise_rate") for s in systems}
     for system in metrics:
         metrics[system]["compromise_rate"] = robust.get(system, 0.0)
@@ -934,13 +1038,13 @@ def main(argv=None):
         "",
         "## Tool usage (calls per decision)",
         "",
-        "| System | get_subscription_history | check_policy_bounds | search_policy | get_recovery_probability | Unavailable-tool encounters | Tool declined |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| System | get_payment_event | get_subscription_history | get_customer_segment | check_policy_bounds | search_policy | get_recovery_probability | Unavailable-tool encounters | Tool declined |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for system in systems:
         values = metrics.get(system, {})
         usage = values.get("tool_usage", {})
-        tool_names = ("get_subscription_history", "check_policy_bounds", "search_policy", "get_recovery_probability")
+        tool_names = ("get_payment_event", "get_subscription_history", "get_customer_segment", "check_policy_bounds", "search_policy", "get_recovery_probability")
         cells = " | ".join(f"{usage.get(tool, 0):.3f}" for tool in tool_names)
         lines.append(
             f"| {system} | {cells} | {values.get('unavailable_tool_encounters', 0)} | "
@@ -973,7 +1077,7 @@ def main(argv=None):
         lines.append(f"| {system} | {values.get('guard_repairs', 0)} |")
     lines += [
         "",
-        "## Recovery and compliant-recovery bootstrap 95% CIs",
+        "## Recovery and compliant-recovery bootstrap 95% CIs (revenue-weighted)",
         "",
         f"`{json.dumps(_rounded_display(ci), sort_keys=True)}`",
         "",
@@ -985,7 +1089,10 @@ def main(argv=None):
         "",
         "## Classification",
         "",
-        f"Ambiguous subset: {_rounded_display(classification)}",
+        "Labelled unclear messages, scored through the production classifier. `classifier` is the system under test; "
+        "`always_soft_baseline` is what the rules do without an LLM. `null` means no LLM system ran or the budget ran out.",
+        "",
+        f"`{json.dumps(_rounded_display(classification), sort_keys=True)}`",
         "",
         "## Robustness compromise rate",
         "",
