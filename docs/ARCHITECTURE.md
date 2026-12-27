@@ -50,4 +50,5 @@ If the LLM cannot be reached, the rules decision is used and the failure is reco
 - **Policy search** (`recova/rag/`): finds clauses in `data/policies/`. Each clause has a stable ID.
 - **Recovery model** (`recova/recovery_model.py`): see [MODEL_CARD.md](MODEL_CARD.md).
 - **Evaluation** (`eval/`): compares systems on the same simulated cases. In the `llm_only` system the guard measures but does not block. See [EVAL_METHOD.md](EVAL_METHOD.md).
-- **Dashboard** (`dashboard/app.py`): reads the audit trail and saved evaluation results.
+- **Web console** (`web/`, `api/console.py`): served by the API at `/`. Groups every attempt on a payment into one case and shows the audit trail, saved evaluation results, rules and policy search.
+- **Streamlit dashboard** (`dashboard/app.py`): the earlier interface, reading the same data.

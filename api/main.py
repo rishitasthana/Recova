@@ -20,11 +20,15 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 
+from api.console import router as console_router
 from recova import db
 from recova.pipeline import process_failed_payment
 from recova.rag import search_policy
@@ -71,6 +75,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+WEB = Path(__file__).parent.parent / "web"
+app.include_router(console_router)
+app.mount("/static", StaticFiles(directory=WEB), name="static")
+
+
+@app.get("/", include_in_schema=False)
+async def console():
+    """The web console."""
+    return FileResponse(WEB / "index.html")
 
 
 # ─────────────────────────────────────────────────────────────────────────────

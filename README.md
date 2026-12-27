@@ -11,16 +11,14 @@ ReCova recovers failed subscription payments. When a payment fails, an LLM advis
 
 The project runs fully offline: payments, declines and recovery outcomes come from a seeded simulator, so no payment-gateway account, credentials or real customer data are involved.
 
-![Agent Trace tab: the agent proposed an immediate retry at night, and the guard moved it to 8 a.m.](docs/images/agent-trace.png)
+![The console's Cases page: the agent proposed an immediate retry at 23:16, and the guard moved it to 08:00](docs/images/console-cases.png)
 
 *A real decision by Gemini 3.5 Flash-Lite on a simulated payment. The agent chose its own tools and proposed an immediate retry. The guard moved it out of quiet hours.*
 
 <details>
-<summary>More screenshots: Overview and Sandbox</summary>
+<summary>More screenshots: Try a payment</summary>
 
-![Overview tab with simulated payments handled by the rules](docs/images/overview.png)
-
-![Sandbox tab showing each step for one simulated payment](docs/images/sandbox.png)
+![Try a payment page: a simulated expired card, and the reminder the rules chose](docs/images/console-try.png)
 
 </details>
 
@@ -34,7 +32,7 @@ The project runs fully offline: payments, declines and recovery outcomes come fr
 - **Policy guard** (fully deterministic): max retries, stale-payment cutoff, minimum retry spacing, quiet hours, weekly contact limit and a hard "never retry permanent declines" rule. Timing violations are **repaired** by deferring the action to the next allowed time; substantive violations fall back to the rules decision or a stop.
 - **Dunning message generator** for email, SMS and CRM tickets, with a deterministic validator (no invented offers, no legal threats, must contain the payment-link token) and template fallback.
 - **Audit trail** in SQLite: events, classifications, decisions (rule / LLM / final decision and source), agent tool traces, LLM calls with tokens, latency and cost, citations, and outcomes.
-- **FastAPI** service and a **Streamlit** dashboard with decision traces, evaluation results and a policy library.
+- **FastAPI** service with a **web console** (plain HTML, CSS and JavaScript, no build step): every case with what the rules, the agent and the guard each said, a page to try a payment, evaluation results, rules and policy search. The earlier Streamlit dashboard is still included.
 
 ## Architecture
 
@@ -59,7 +57,8 @@ flowchart LR
 | Policy documents and retrieval | `data/policies/`, `recova/rag/` |
 | Simulator and gateway abstraction | `recova/gateway/` |
 | Evaluation harness | `eval/` |
-| Dashboard | `dashboard/app.py` |
+| Web console | `web/`, with its data endpoints in `api/console.py` |
+| Streamlit dashboard (earlier interface) | `dashboard/app.py` |
 
 ## Quick start (offline, no keys needed)
 
@@ -73,7 +72,7 @@ python scripts/batch_runner.py
 python -m uvicorn api.main:app --reload
 ```
 
-In a second terminal: `python -m streamlit run dashboard/app.py`
+Then open <http://localhost:8000>. The earlier Streamlit dashboard still runs with `python -m streamlit run dashboard/app.py`.
 
 Run the tests: `python -m pytest -v`
 
@@ -163,7 +162,8 @@ With the offline embedder, the correct policy clause is in the top 3 results for
 - Mock-provider results do not measure LLM quality.
 - Harm from rule violations (churn, issuer penalties, complaints) is not modelled; optional penalty weights default to zero and are assumptions, not measurements.
 - No fairness or drift analysis has been done.
-- The dashboard caches reads; use the refresh button after new events.
+- The console has no login. Run it on your own machine only.
+- The Streamlit dashboard caches reads; use the refresh button after new events.
 
 ## What broke (and what it taught)
 
@@ -177,6 +177,7 @@ With the offline embedder, the correct policy clause is in the top 3 results for
 
 ## API
 
+- `GET /` (web console), `GET /console/...` (its data)
 - `GET /health`
 - `POST /webhook` (event ingestion), `POST /simulate`, `POST /recover`
 - `GET /events`, `GET /metrics`, `GET /rules`
@@ -195,7 +196,8 @@ recova/         classifier, rules, guard, pipeline, agent, LLM providers, RAG, s
 data/policies/  synthetic policy clauses (with stable IDs)
 scripts/        data generation, training, indexing, smoke test
 eval/           evaluation harness, sweeps, diagnostics
-dashboard/      Streamlit UI
+web/            web console
+dashboard/      earlier Streamlit UI
 docs/           architecture, evaluation method, model card, screenshots
 tests/          pytest suite (runs offline; CI uses the mock provider)
 ```
