@@ -150,9 +150,31 @@ With the offline embedder, the correct policy clause is in the top 3 results for
 
 ### System comparison
 
-**Final results pending.** A planned run with Gemini 3.5 Flash-Lite (300 new cases) is in progress. Its cases, main comparison and size were fixed before it started, and the result will be reported whichever way it goes. An earlier 50-case trial was too small to separate the LLM from the guarded rules. See the 2026-12-27 section of [docs/EVAL_METHOD.md](docs/EVAL_METHOD.md).
+**On 300 new simulated cases, the LLM system did not beat the best simple baseline.** Gemini 3.5 Flash-Lite with the guard recovered 55.5% of the money at risk. Guarded rules plus one extra reminder rule recovered 57.1%. The difference is -1.6 points, with a 95% interval of -6.3 to 2.9, so this run does not show that either one is better.
 
-<!-- When a real run exists, add: provider/model, N and seeds, a table of raw and compliant recovery with paired CIs vs rules_guarded, violation rates, cost and latency per 1,000 decisions, and the compromise rates. Report the result as measured, even if the LLM does not beat rules_guarded. -->
+| System | Compliant recovery (95% interval) | Raw recovery | Decisions breaking a limit |
+|---|---:|---:|---:|
+| `rules_original`: rules, no guard | 25.5% (18.5 to 33.2) | 51.6% | 52.4% |
+| `rules_guarded`: rules with the guard | 52.2% (44.4 to 60.2) | 52.2% | 0% |
+| `rules_guarded_reminder`: the same, plus a reminder on permanent declines | 57.1% (49.4 to 64.6) | 57.1% | 0% |
+| `hybrid`: LLM agent with the guard | 55.5% (47.8 to 63.6) | 55.5% | 0% |
+
+Compliant recovery is the share of money at risk recovered in cases where no limit was broken.
+
+| `hybrid` compared with | Difference in compliant recovery | 95% interval |
+|---|---:|---:|
+| `rules_guarded_reminder` (main comparison) | -1.6 points | -6.3 to 2.9 |
+| `rules_guarded` | +3.3 points | -2.4 to 9.4 |
+| `rules_original` | +30.0 points | 21.9 to 38.4 |
+
+- **The guard made the clear difference.** It took limit-breaking decisions from 52.4% to 0%, with or without the LLM. The +30.0 points over `rules_original` comes mostly from the guard, not the LLM.
+- **Reading unclear bank messages:** the classifier, which uses the LLM for these, got 22 of 24 hand-written messages right, against 12 of 24 for always guessing "soft". The set is small, so this is only indicative.
+- **Cost:** about $2.43 per 1,000 cases at Google's list price. The run itself used the free tier.
+- **Not measured:** latency, because free-tier pacing adds waiting time, and resistance to injected text, because the robustness pass was not part of this run.
+
+The setup was seeds 90002, 90003 and 90004 with 100 cases each. The cases, size and main comparison were fixed before the run started. See the 2026-12-27 revision in [docs/EVAL_METHOD.md](docs/EVAL_METHOD.md).
+
+![The console's Results page for this run](docs/images/console-results.png)
 
 ## Limitations
 
